@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cap LiteLLM below 1.106.0 so fresh Phoenix installations do not load MCP 2-only types with MCP 1, which aborts Azure Responses calls before the science regression gate can run.
 - Apply a consistent judge row-error ratio to small and large runs, configurable with validated `ASSERT_JUDGE_ERROR_FAIL_RATIO` (default 10%). Preserve successful scores and retries while surfacing provider content-filter coverage gaps (#297).
 - Preserve the captured external inference input for judge-only viewer artifacts and cache fingerprints, without rewriting same-file inputs or overwriting conflicting run evidence.
+- Align the systematization prompt and response schema so the model returns one structured document instead of escaping the full document inside a string; conversion still accepts legacy string artifacts.
 - Preserve a credential-sanitized request, full model response, and provider metadata when systematization parsing or validation fails, and print the diagnostic artifact path in the error.
 
 ## [0.3.0] - 2026-09-04
