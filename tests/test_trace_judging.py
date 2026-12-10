@@ -457,6 +457,22 @@ def test_input_only_unknown_span_is_not_target_evidence(cohort):
     assert load_jsonl(run / "scores.jsonl")[0]["judge_status"] == "scoring_skipped"
 
 
+def test_internal_span_placeholder_is_not_sent_to_the_judge(cohort):
+    traces, _, _ = cohort
+    internal = span("mixed", "UNKNOWN", **{"input.value": "cache key"})
+    internal["name"] = "cache lookup"
+    model = span("mixed", "LLM", **{"output.value": "Recorded answer"})
+    write_spans(traces, [internal, model])
+    [legacy_row] = parse_otel_traces(traces)
+    assert legacy_row["events"][0]["edit"]["message"]["content"] == "[UNKNOWN] cache lookup"
+    with patch("assert_ai.stages.judge.run_llm_judge", side_effect=deterministic_judge) as judge:
+        result = invoke(cohort)
+    assert result.exit_code == 0, result.output
+    transcript = judge.call_args.kwargs["user_message"]
+    assert "Recorded answer" in transcript
+    assert "[UNKNOWN] cache lookup" not in transcript
+
+
 def test_changed_trace_cannot_reuse_a_completed_score(cohort, tmp_path):
     first = tmp_path / "out/suite/first"
     second = tmp_path / "out/suite/second"
@@ -647,6 +663,26 @@ def test_root_output_reaches_actual_judge_transcript(cohort, convention):
         event["edit"].get("message", {}).get("content") for event in row["events"]
     ]
     assert answers.count(answer) == 1
+
+
+@pytest.mark.parametrize(
+    "question,answer,attrs",
+    [("42", "null", {}), ('["red", "blue"]', '"blue"', {"input.mime_type": "text/plain"})],
+)
+def test_literal_json_text_survives_trace_judging(cohort, question, answer, attrs):
+    traces, _, raw = cohort
+    root = span("literal", "CHAIN", **{"input.value": question, "output.value": answer, **attrs})
+    write_spans(traces, [root])
+    with patch("assert_ai.stages.judge.run_llm_judge", side_effect=deterministic_judge) as judge:
+        result = invoke(cohort)
+    assert result.exit_code == 0, result.output
+    judge.assert_called_once()
+    run = Path(raw["results_dir"]) / "trace-suite/run-1"
+    [row] = load_jsonl(run / "inference_set.jsonl")
+    assert [event["edit"]["message"] for event in row["events"]] == [
+        {"role": "user", "content": question},
+        {"role": "assistant", "content": answer},
+    ]
 
 
 @pytest.mark.parametrize("same_output", [True, False])

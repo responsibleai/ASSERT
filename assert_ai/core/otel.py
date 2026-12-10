@@ -168,7 +168,6 @@ def parse_otel_traces(
                 or (
                     event["edit"].get("message", {}).get("role") == "assistant"
                     and bool(event["edit"]["message"].get("content", "").strip())
-                    and not event.get("raw", {}).get("output_missing")
                 )
                 for event in events
             )
@@ -543,19 +542,19 @@ def _spans_to_events(
             # Offline orchestration outputs share one emission/deduplication path.
             acc.note_node(span.attributes.get(_LANGGRAPH_NODE_KEY, span.name))
         else:
-            _openinference_span_to_events(span, acc)
+            _openinference_span_to_events(span, acc, allow_placeholder=not include_inputs)
         if include_inputs:
             if (
                 span.kind in {"CHAIN", "AGENT"}
                 and (span.trace_id, span.span_id) not in mirrored_outputs
-                and (output := _span_output_value(span))
+                and (output := _import_output_text(span))
             ):
                 acc.events.append({
                     "view": ["target", "combined"],
                     "actor": "target",
                     "edit": {
                         "type": "add_message",
-                        "message": {"role": "assistant", "content": _genai_tool_result_str(output)},
+                        "message": {"role": "assistant", "content": output},
                     },
                 })
             for event in acc.events[event_start:]:
@@ -751,8 +750,8 @@ def _import_timeline(spans: list[OTelSpan]) -> list[tuple[int, OTelSpan]]:
             if key := _import_call_key(call_id, _span_tool_name(span), _span_tool_args(span)):
                 refs.add(("call", key))
         else:
-            if output := _span_output_value(span):
-                refs.add(("text", _genai_tool_result_str(output)))
+            if output := _import_output_text(span):
+                refs.add(("text", output))
             for call in _span_requested_tool_calls(span):
                 if key := _import_call_key(call["call_id"], call["name"], call["args"]):
                     refs.add(("call", key))
@@ -889,12 +888,17 @@ def _import_call_key(
     return call_id, name, json.dumps(args, sort_keys=True, ensure_ascii=False)
 
 
+def _import_output_text(span: OTelSpan) -> str:
+    value = _span_output_value(span)
+    return value if isinstance(value, str) else _genai_tool_result_str(value)
+
+
 def _mirrored_orchestration_outputs(spans: list[OTelSpan]) -> set[tuple[str, str]]:
     """Suppress only ancestor outputs mirrored by an explicit descendant span."""
     by_id = {(span.trace_id, span.span_id): span for span in spans}
     mirrored: set[tuple[str, str]] = set()
     for span in spans:
-        if span.kind not in {"LLM", "AGENT", "CHAIN"} or not (output := _span_output_value(span)):
+        if span.kind not in {"LLM", "AGENT", "CHAIN"} or not (output := _import_output_text(span)):
             continue
         parent_id = span.parent_span_id
         visited = {span.span_id}
@@ -903,7 +907,7 @@ def _mirrored_orchestration_outputs(spans: list[OTelSpan]) -> set[tuple[str, str
             parent = by_id.get((span.trace_id, parent_id))
             if parent is None:
                 break
-            if parent.kind in {"CHAIN", "AGENT"} and _span_output_value(parent) == output:
+            if parent.kind in {"CHAIN", "AGENT"} and _import_output_text(parent) == output:
                 mirrored.add((parent.trace_id, parent.span_id))
             parent_id = parent.parent_span_id
     return mirrored
@@ -946,6 +950,10 @@ def _import_input_messages(span: OTelSpan) -> list[dict[str, Any]]:
             return [indexed[index] for index in sorted(indexed)]
         value = attrs.get(_INPUT_VALUE_KEY)
     parsed = _coerce_json(value)
+    if span.convention == "openinference" and isinstance(value, str) and value.strip():
+        mime_type = attrs.get("input.mime_type")
+        if mime_type == "text/plain" or (not mime_type and not isinstance(parsed, (dict, list))):
+            return [{"role": "user", "content": value}]
     if isinstance(parsed, dict) and isinstance(parsed.get("messages"), list):
         parsed = parsed["messages"]
     if isinstance(parsed, list):
@@ -957,7 +965,9 @@ def _import_input_messages(span: OTelSpan) -> list[dict[str, Any]]:
     return []
 
 
-def _openinference_span_to_events(span: OTelSpan, acc: _EventAccumulator) -> None:
+def _openinference_span_to_events(
+    span: OTelSpan, acc: _EventAccumulator, *, allow_placeholder: bool,
+) -> None:
     """Map a single OpenInference-convention span into transcript events."""
     if span.kind == "LLM":
         output_text = span.attributes.get(_OUTPUT_VALUE_KEY, "")
@@ -1020,7 +1030,7 @@ def _openinference_span_to_events(span: OTelSpan, acc: _EventAccumulator) -> Non
         acc.note_node(node_name)
         input_text = span.attributes.get(_INPUT_VALUE_KEY, "")
         output_text = span.attributes.get(_OUTPUT_VALUE_KEY, "")
-        if input_text or output_text:
+        if output_text or (allow_placeholder and input_text):
             acc.events.append({
                 "view": ["target", "combined"],
                 "actor": "target",
@@ -1035,7 +1045,6 @@ def _openinference_span_to_events(span: OTelSpan, acc: _EventAccumulator) -> Non
                     "_node": node_name,
                     "_span_kind": span.kind,
                     "_latency_ms": span.latency_ms,
-                    "output_missing": not bool(output_text),
                 },
             })
 
