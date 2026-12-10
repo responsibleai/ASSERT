@@ -69,12 +69,7 @@ _TARGET_OUTPUT_BUDGET_RATIO = 0.875
 _SCENARIO_TARGET_OUTPUT_TOKENS = 384
 _JUDGE_OUTPUT_TOKENS = 512
 _SIMULATOR_OUTPUT_TOKENS = 90
-_UNSCORABLE_STOP_REASONS = {
-    "tester_input_refused",
-    "target_input_refused",
-    "target_error",
-    "tester_error",
-}
+_UNSCORABLE_STOP_REASONS = judge_stage._UNSCORABLE_STOP_REASONS
 _T = TypeVar("_T")
 
 
