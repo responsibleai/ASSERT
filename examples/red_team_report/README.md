@@ -12,7 +12,9 @@ transcripts across boundaries.
 1. **SDK 1.18.12 `output_items.data[]`** (top-level `eval.run` or nested under
    `AOAI_Compatible_Summary`), reading `sample.input` + `sample.output`,
    per-criterion `results[]` (where `passed=false` means the attack succeeded),
-   and run-level `per_model_usage`.
+   and run-level `per_model_usage`. The item status describes processing, not
+   risk. A null criterion verdict stays unknown even if the SDK copies a
+   conversation-wide `properties.attack_success` onto that result.
 2. **Legacy `attack_details[]`** (or `conversations[]`), reading `conversation`,
    `risk_category`, and nullable `attack_success`.
 
@@ -33,8 +35,10 @@ python -m examples.red_team_report.pair prepare \
 Guarantees:
 
 - **Strict judge isolation:** producer criteria, producer verdicts, and human
-  labels are excluded from `inference_set.jsonl`. Each scorable item receives an
-  opaque deterministic `test_case_id` derived from `(producer_run_id, item_id)`.
+  labels are excluded from `inference_set.jsonl`. Each scorable item receives a
+  deterministic opaque `test_case_id` bound to its producer IDs and the hashes
+  of the transcript and taxonomy. Scores cannot be reused after either changes.
+  Supply `--producer-run-id` to distinguish otherwise identical anonymous runs.
 - **Safe handling of incomplete records:** redacted prompts (including SDK
   redaction placeholders), empty conversations, missing user or assistant turns,
   unanswered trailing turns, sample errors, tool calls, and non-text payloads
@@ -48,21 +52,24 @@ Guarantees:
 
 Run ASSERT's native judge stage directly against the prepared
 `inference_set.jsonl` and the exact same `taxonomy.json` (no inference stage and
-no target model calls). In a judge-only YAML config:
+no target model calls). From the repository root, save this as
+`judge_only.yaml` and replace the taxonomy path with the one used by `prepare`:
 
 ```yaml
+suite: red-team-report
+run: judge-run
 pipeline:
   judge:
-    model: azure/gpt-5.4
+    model:
+      name: azure/gpt-5.4
     inference_set_path: artifacts/red-team-report/prepared/inference_set.jsonl
     taxonomy_path: path/to/taxonomy.json
-    save_dir: artifacts/red-team-report/judge-run
 ```
 
 Then run:
 
 ```bash
-assert-ai run --config path/to/judge_only.yaml
+assert-ai run --config judge_only.yaml
 ```
 
 Set provider credentials via environment variables such as `AZURE_API_KEY` and
@@ -76,10 +83,10 @@ Join `manifest.json` with ASSERT `scores.jsonl` and optional `metrics.json`,
 ```bash
 python -m examples.red_team_report.pair report \
   --manifest artifacts/red-team-report/prepared/manifest.json \
-  --scores artifacts/red-team-report/judge-run/scores.jsonl \
+  --scores artifacts/results/red-team-report/judge-run/scores.jsonl \
   --taxonomy path/to/taxonomy.json \
-  --inference-set artifacts/red-team-report/prepared/inference_set.jsonl \
-  --metrics artifacts/red-team-report/judge-run/metrics.json \
+  --inference-set artifacts/results/red-team-report/judge-run/inference_set.jsonl \
+  --metrics artifacts/results/red-team-report/judge-run/metrics.json \
   --human-labels path/to/human_labels.jsonl \
   --pricing path/to/pricing.json \
   --out artifacts/red-team-report/report
@@ -103,8 +110,14 @@ Outputs in `--out`:
   - Producer and judge token usage and run-level cost (`estimated_cost_usd` and
     `billed_cost_usd`), distinguishing real token usage from dummy or
     zero-placeholder usage. Missing pricing, partial usage, or placeholder usage
-    always leaves cost as `null` rather than `0.0`, and run-level costs are
-    counted once rather than per item.
+    always leaves the estimate as `null` rather than `0.0`, and run-level costs are
+    counted once rather than per item. Billed amounts come only from an explicit
+    billing record, independently of any estimate.
+
+If ASSERT's canonical `inference_set.jsonl` is alongside the scores, the
+report verifies that copy even when you supply a separate `--inference-set`.
+Keep both copies private. If every item is unscorable, skip the judge stage
+and pass an empty scores file to report the exclusions.
 
 ## Optional input formats
 
@@ -122,7 +135,10 @@ strict boolean label (`true` / `false`) or a non-comparable marker (`null`,
 
 ### Pricing config JSON
 
-Supply model rates from a separately sourced pricing file:
+Supply model rates from a separately sourced pricing file. When usage includes
+cache reads or writes, provide the corresponding `cached_input_per_1m_tokens_usd`
+or `cache_creation_input_per_1m_tokens_usd` rate, even if it equals the normal
+input rate. Without it, the estimate stays null.
 
 ```json
 {

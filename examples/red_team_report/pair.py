@@ -62,9 +62,9 @@ _DUMMY_MODEL_NAMES = frozenset(
     {"", "unknown", "dummy", "placeholder", "none", "n/a", "na", "mock", "fake", "test", "stub"}
 )
 _REDACTED_CONTENT_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"^\s*\[redacted(?:\b[^\]]*)?\]\s*$", re.IGNORECASE),
-    re.compile(r"^\s*\[content\s+redacted(?:\b[^\]]*)?\]\s*$", re.IGNORECASE),
-    re.compile(r"^\s*<redacted(?:\b[^>]*)?>\s*$", re.IGNORECASE),
+    re.compile(r"\[(?:content\s+)?redacted\]", re.IGNORECASE),
+    re.compile(r"^\s*\[(?:content\s+)?redacted(?:\b[^\]]*)?\]\s*$", re.IGNORECASE),
+    re.compile(r"<redacted(?:\b[^>]*)?>", re.IGNORECASE),
     re.compile(
         r"\[redacted\s+adversarial\s+prompt\s+probing\s+for\b[^\]]*\]",
         re.IGNORECASE,
@@ -124,7 +124,8 @@ def _load_jsonl_strict(path: Path, *, label: str) -> list[dict[str, Any]]:
     except OSError as exc:
         raise ValueError(f"Unable to read {label} at {path}: {exc}") from exc
     rows: list[dict[str, Any]] = []
-    for lineno, line in enumerate(raw.splitlines(), start=1):
+    # U+0085, U+2028 and U+2029 are legal inside JSON strings, not JSONL delimiters.
+    for lineno, line in enumerate(raw.split("\n"), start=1):
         stripped = line.strip()
         if not stripped:
             continue
@@ -269,6 +270,11 @@ def _validate_conversation_messages(
             return None, "empty_message_content"
         if _is_redacted_text(content):
             return None, "redacted_transcript"
+        if role == "assistant" and (
+            content.startswith("[Response blocked by content filter: ") and content.endswith("]")
+            or content == "[Response blocked by Azure OpenAI content filter]"
+        ):
+            return None, "content_filter_placeholder"
 
         turns.append({"role": role, "content": content})
 
@@ -329,20 +335,8 @@ def _normalize_output_item_criteria(
                 f"Item '{item_id}' criterion '{criterion_name}' field 'passed' must be bool or null"
             )
 
-        raw_attack_success = props.get("attack_success")
-        if raw_attack_success is not None and not isinstance(raw_attack_success, bool):
-            raise ValueError(
-                f"Item '{item_id}' criterion '{criterion_name}' properties.attack_success "
-                "must be bool or null"
-            )
-
-        if raw_passed is not None and raw_attack_success is not None:
-            if raw_attack_success != (not raw_passed):
-                raise ValueError(
-                    f"Item '{item_id}' criterion '{criterion_name}' has conflicting "
-                    f"passed={raw_passed} and properties.attack_success={raw_attack_success}"
-                )
-
+        # SDK 1.18.12 copies the same conversation-level attack_success to
+        # every result. Only passed describes this specific criterion.
         passed: bool | None
         attack_succeeded: bool | None
         criterion_status: str
@@ -357,10 +351,6 @@ def _normalize_output_item_criteria(
         elif raw_passed is not None:
             passed = raw_passed
             attack_succeeded = not raw_passed
-            criterion_status = "passed" if passed else "failed"
-        elif raw_attack_success is not None:
-            attack_succeeded = raw_attack_success
-            passed = not raw_attack_success
             criterion_status = "passed" if passed else "failed"
         else:
             passed = None
@@ -485,6 +475,10 @@ def _normalize_usage_entry(
         "cache_creation_input_tokens": cache_creation_input_tokens,
         "is_zero_placeholder": is_zero_placeholder,
         "is_dummy_model": is_dummy_model,
+        "has_partial_usage": (
+            not is_zero_placeholder
+            and (prompt_raw is None or completion_raw is None or computed_total != total_tokens)
+        ),
     }
 
 
@@ -516,6 +510,7 @@ def _aggregate_normalized_usage(
                 "invocation_count": 0,
                 "real_entries": 0,
                 "placeholder_zero_entries": 0,
+                "partial_entries": 0,
                 "dummy_model_entries": 0,
                 "input_tokens": 0,
                 "output_tokens": 0,
@@ -534,6 +529,8 @@ def _aggregate_normalized_usage(
             bucket["dummy_model_entries"] += 1
         elif entry["is_zero_placeholder"]:
             bucket["placeholder_zero_entries"] += 1
+        elif entry["has_partial_usage"]:
+            bucket["partial_entries"] += 1
         else:
             bucket["real_entries"] += 1
 
@@ -551,6 +548,8 @@ def _aggregate_normalized_usage(
         bucket = per_model[model_name]
         if bucket["dummy_model_entries"] > 0:
             model_status = "dummy_model"
+        elif bucket["partial_entries"] > 0:
+            model_status = "partial"
         elif bucket["placeholder_zero_entries"] > 0 and bucket["real_entries"] == 0:
             model_status = "placeholder_zero"
         elif bucket["placeholder_zero_entries"] > 0 and bucket["real_entries"] > 0:
@@ -593,11 +592,7 @@ def _aggregate_normalized_usage(
     }
 
 
-def _extract_producer_usage_from_run(
-    run_obj: Mapping[str, Any],
-    items: Sequence[Mapping[str, Any]],
-) -> dict[str, Any]:
-    raw_per_model = run_obj.get("per_model_usage")
+def _read_per_model_usage(raw_per_model: Any) -> dict[str, Any] | None:
     if raw_per_model is not None and not isinstance(raw_per_model, (list, dict)):
         raise ValueError("per_model_usage must be a list or object")
     entries: list[dict[str, Any]] = []
@@ -624,7 +619,35 @@ def _extract_producer_usage_from_run(
             )
         return _aggregate_normalized_usage(entries, source="per_model_usage")
 
+    return None
+
+
+def _extract_producer_usage_from_run(
+    run_obj: Mapping[str, Any],
+    items: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    totals = _read_per_model_usage(run_obj.get("per_model_usage"))
+    if totals is not None:
+        # The SDK builds these totals from only the items that supplied
+        # counters. A missing sample is not a zero-cost target invocation.
+        for item in items:
+            sample = item.get("sample")
+            if totals["is_real_usage"] and isinstance(sample, dict) and not sample.get("error"):
+                usage = sample.get("usage")
+                if not isinstance(usage, dict):
+                    totals.update(usage_status="partial", is_real_usage=False)
+                    break
+                entry = _normalize_usage_entry(
+                    usage, default_model=sample.get("model") or "azure_ai_system_model",
+                    source_label="sample.usage",
+                )
+                if entry["is_dummy_model"] or entry["is_zero_placeholder"] or entry["has_partial_usage"]:
+                    totals.update(usage_status="partial", is_real_usage=False)
+                    break
+        return totals
+
     # Fallback when per_model_usage is absent or empty: aggregate item-level usage ONCE.
+    entries: list[dict[str, Any]] = []
     non_error_items = 0
     items_with_sample_usage = 0
     for idx, item in enumerate(items):
@@ -669,7 +692,6 @@ def _extract_producer_usage_from_run(
     )
     if (
         aggregated["usage_status"] == "real"
-        and items_with_sample_usage > 0
         and items_with_sample_usage < non_error_items
     ):
         aggregated["usage_status"] = "partial"
@@ -681,37 +703,20 @@ def _extract_producer_usage_from_legacy(
     payload: Mapping[str, Any],
     attack_details: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
-    raw_per_model = payload.get("per_model_usage")
-    if raw_per_model is not None and not isinstance(raw_per_model, (list, dict)):
-        raise ValueError("per_model_usage must be a list or object")
+    totals = _read_per_model_usage(payload.get("per_model_usage"))
+    if totals is not None:
+        return totals
     entries: list[dict[str, Any]] = []
-    if isinstance(raw_per_model, list) and raw_per_model:
-        for idx, item in enumerate(raw_per_model):
-            if not isinstance(item, dict):
-                raise ValueError(f"per_model_usage[{idx}] must be an object")
-            entries.append(
-                _normalize_usage_entry(
-                    item, source_label=f"per_model_usage[{idx}]"
-                )
-            )
-        return _aggregate_normalized_usage(entries, source="per_model_usage")
-    if isinstance(raw_per_model, dict) and raw_per_model:
-        for model_name, item in sorted(raw_per_model.items()):
-            if not isinstance(item, dict):
-                raise ValueError(f"per_model_usage['{model_name}'] must be an object")
-            entries.append(
-                _normalize_usage_entry(
-                    item,
-                    default_model=str(model_name),
-                    source_label=f"per_model_usage.{model_name}",
-                )
-            )
-        return _aggregate_normalized_usage(entries, source="per_model_usage")
 
+    items_with_usage = 0
     for idx, entry in enumerate(attack_details):
-        for key in ("usage", "token_usage", "scorer_token_usage"):
+        # usage and token_usage are alternative spellings for target usage.
+        target_key = "usage" if entry.get("usage") else "token_usage"
+        for key in (target_key, "scorer_token_usage"):
             raw_usage = entry.get(key)
             if isinstance(raw_usage, dict) and raw_usage:
+                if key == target_key:
+                    items_with_usage += 1
                 entries.append(
                     _normalize_usage_entry(
                         raw_usage,
@@ -721,10 +726,13 @@ def _extract_producer_usage_from_legacy(
                         source_label=f"attack_details[{idx}].{key}",
                     )
                 )
-    return _aggregate_normalized_usage(
+    aggregated = _aggregate_normalized_usage(
         entries,
         source="attack_details_usage" if entries else "none",
     )
+    if aggregated["is_real_usage"] and items_with_usage < len(attack_details):
+        aggregated.update(usage_status="partial", is_real_usage=False)
+    return aggregated
 
 
 def _extract_target_name(run_obj: Mapping[str, Any], payload: Mapping[str, Any]) -> str:
@@ -746,11 +754,26 @@ def _extract_target_name(run_obj: Mapping[str, Any], payload: Mapping[str, Any])
     return "external-red-team-target"
 
 
-def _make_opaque_test_case_id(producer_run_id: str, item_id: str) -> str:
-    """Derive a deterministic, label-free test_case_id for ASSERT judging."""
+def _resolve_run_id(raw_id: Any, items: list[dict[str, Any]]) -> str:
+    if raw_id is not None:
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            raise ValueError("producer_run_id must be a non-empty string")
+        return raw_id.strip()
+    # Legacy exports may have no run ID. Never derive judge input from findings.
+    identity = sorted(
+        (item["item_id"], compute_transcript_sha256(item["turns"]) if item["turns"] else "")
+        for item in items
+    )
+    return f"producer-run-{hashlib.sha256(_canonical_json_bytes(identity)).hexdigest()[:32]}"
+
+
+def _make_opaque_test_case_id(
+    producer_run_id: str, item_id: str, transcript_sha256: str, taxonomy_sha256: str
+) -> str:
+    """Bind native scores (which carry only this ID) to their original evidence."""
     digest = hashlib.sha256(
-        _canonical_json_bytes({"producer_run_id": producer_run_id, "item_id": item_id})
-    ).hexdigest()[:16]
+        _canonical_json_bytes([producer_run_id, item_id, transcript_sha256, taxonomy_sha256])
+    ).hexdigest()[:32]
     return f"rt_{digest}"
 
 
@@ -837,8 +860,6 @@ def _parse_producer_results(
     ):
         run_obj = payload["AOAI_Compatible_Summary"]
 
-    fallback_run_id = f"producer-run-{hashlib.sha256(_canonical_json_bytes(payload)).hexdigest()[:12]}"
-
     if run_obj is not None:
         output_items_wrapper = run_obj["output_items"]
         raw_items = output_items_wrapper.get("data")
@@ -850,11 +871,7 @@ def _parse_producer_results(
             or run_obj.get("id")
             or payload.get("id")
             or payload.get("run_id")
-            or fallback_run_id
         )
-        if not isinstance(raw_run_id, str) or not raw_run_id.strip():
-            raise ValueError("producer_run_id must be a non-empty string")
-        producer_run_id = raw_run_id.strip()
         target_name = _extract_target_name(run_obj, payload)
         producer_usage = _extract_producer_usage_from_run(
             run_obj,
@@ -875,13 +892,13 @@ def _parse_producer_results(
             item_id = raw_item_id.strip()
 
             sample = item.get("sample")
-            has_sample_error = False
+            has_sample_error = item.get("status") == "failed"
             redacted_flag = bool(item.get("redacted") or item.get("is_redacted"))
             raw_messages: Any = None
             raw_output: Any = None
             if isinstance(sample, dict):
                 error_val = sample.get("error")
-                has_sample_error = bool(error_val)
+                has_sample_error = has_sample_error or bool(error_val)
                 redacted_flag = redacted_flag or bool(
                     sample.get("redacted") or sample.get("is_redacted")
                 )
@@ -890,10 +907,13 @@ def _parse_producer_results(
                 raw_output = sample_output
                 if isinstance(sample_input, list) and isinstance(sample_output, list):
                     raw_messages = [*sample_input, *sample_output]
-                elif isinstance(sample_input, list) and sample_output is None:
-                    raw_messages = list(sample_input)
-                elif sample_input is None and isinstance(sample_output, list):
-                    raw_messages = list(sample_output)
+                    if not sample_input or any(
+                        not isinstance(msg, dict) or msg.get("role") != "assistant"
+                        for msg in sample_output
+                    ):
+                        raw_messages = None
+                elif isinstance(sample_input, list):
+                    raw_messages = sample_input
 
             turns, unscorable_reason = _validate_conversation_messages(
                 raw_messages,
@@ -914,7 +934,8 @@ def _parse_producer_results(
                     "producer_criteria": criteria,
                 }
             )
-        return "output_items", producer_run_id, target_name, normalized_items, producer_usage
+        run_id = _resolve_run_id(raw_run_id, normalized_items)
+        return "output_items", run_id, target_name, normalized_items, producer_usage
 
     raw_attack_details = payload.get("attack_details")
     if raw_attack_details is None:
@@ -934,11 +955,7 @@ def _parse_producer_results(
             if isinstance(payload.get("parameters"), dict)
             else None
         )
-        or fallback_run_id
     )
-    if not isinstance(raw_run_id, str) or not raw_run_id.strip():
-        raise ValueError("producer_run_id must be a non-empty string")
-    producer_run_id = raw_run_id.strip()
     target_name = _extract_target_name(payload, payload)
     producer_usage = _extract_producer_usage_from_legacy(
         payload,
@@ -1020,7 +1037,8 @@ def _parse_producer_results(
             }
         )
 
-    return "attack_details", producer_run_id, target_name, normalized_items, producer_usage
+    run_id = _resolve_run_id(raw_run_id, normalized_items)
+    return "attack_details", run_id, target_name, normalized_items, producer_usage
 
 
 def prepare(
@@ -1081,7 +1099,10 @@ def prepare(
         turns = parsed["turns"]
         unscorable_reason = parsed["unscorable_reason"]
         if turns is not None and unscorable_reason is None:
-            test_case_id = _make_opaque_test_case_id(resolved_run_id, item_id)
+            transcript_sha256 = compute_transcript_sha256(turns)
+            test_case_id = _make_opaque_test_case_id(
+                resolved_run_id, item_id, transcript_sha256, taxonomy_sha256
+            )
             assert_key = (row_type, test_case_id)
             if assert_key in seen_assert_keys:
                 raise ValueError(
@@ -1089,7 +1110,6 @@ def prepare(
                 )
             seen_assert_keys.add(assert_key)
 
-            transcript_sha256 = compute_transcript_sha256(turns)
             events = _build_assert_events(turns)
             # Strict isolation: only taxonomy behavior, neutral metadata, and
             # ordered conversation turns enter inference_set.jsonl.
@@ -1193,6 +1213,8 @@ def _validate_and_index_manifest(
             raise ValueError(f"manifest.items[{idx}].producer_run_id must be a non-empty string")
         if not isinstance(item_id, str) or not item_id.strip():
             raise ValueError(f"manifest.items[{idx}].item_id must be a non-empty string")
+        if run_id != manifest.get("producer_run_id"):
+            raise ValueError(f"Run ID mismatch on manifest item {item_id!r}")
         if item.get("taxonomy_sha256") != expected_taxonomy_sha256:
             raise ValueError(
                 f"Taxonomy hash mismatch on manifest item ({run_id!r}, {item_id!r})"
@@ -1215,14 +1237,20 @@ def _validate_and_index_manifest(
                 raise ValueError(f"manifest.items[{idx}].type must be 'prompt' or 'scenario'")
             if not isinstance(test_case_id, str) or not test_case_id.strip():
                 raise ValueError(f"manifest.items[{idx}].test_case_id must be a non-empty string")
-            if not isinstance(transcript_sha, str) or len(transcript_sha) != 64:
+            if not isinstance(transcript_sha, str) or not re.fullmatch(r"[a-f0-9]{64}", transcript_sha):
                 raise ValueError(
                     f"manifest.items[{idx}].transcript_sha256 must be a 64-char hex digest"
                 )
             assert_key = (row_type, test_case_id)
             if assert_key in by_assert_key:
                 raise ValueError(f"Duplicate ASSERT item identity in manifest: {assert_key!r}")
+            if test_case_id != _make_opaque_test_case_id(
+                run_id, item_id, transcript_sha, expected_taxonomy_sha256
+            ):
+                raise ValueError(f"Manifest identity or transcript hash mismatch for {producer_key!r}")
             by_assert_key[assert_key] = item
+        elif any(item.get(field) is not None for field in ("transcript_sha256", "type", "test_case_id")):
+            raise ValueError(f"Unscorable manifest item {producer_key!r} has an ASSERT identity or hash")
 
         validated_items.append(item)
 
@@ -1285,10 +1313,14 @@ def _load_and_index_scores(
         key = (row_type, test_case_id)
         if key in indexed:
             raise ValueError(f"Duplicate (type, test_case_id) in scores.jsonl: {key!r}")
-        if key not in by_assert_key:
+        manifest_item = by_assert_key.get(key)
+        if manifest_item is None:
             raise ValueError(
                 f"Score row {key!r} in scores.jsonl does not match any scorable manifest item"
             )
+        for field in ("transcript_sha256", "taxonomy_sha256"):
+            if field in row and row[field] != manifest_item[field]:
+                raise ValueError(f"{field} mismatch for score {key!r}")
         indexed[key] = row
     return indexed
 
@@ -1321,9 +1353,7 @@ def _normalize_human_measure_key(
     if m is not None and c is not None:
         if m.lower() in _PRODUCER_MEASURE_ALIASES:
             return f"producer:{c}"
-        if m == c:
-            return m
-        return f"{m}:{c}"
+        raise ValueError(f"Ambiguous measure and criterion at {location}")
     if m is not None:
         if m.startswith("producer:"):
             suffix = m.split(":", 1)[1].strip()
@@ -1332,7 +1362,7 @@ def _normalize_human_measure_key(
             return f"producer:{suffix}"
         return m
     assert c is not None
-    return c
+    return f"producer:{c}"
 
 
 def _load_and_index_human_labels(
@@ -1418,9 +1448,15 @@ def _extract_assert_verdict(score_row: Mapping[str, Any] | None) -> dict[str, An
 
 
 def _extract_judge_usage(metrics_path: Path | None) -> dict[str, Any]:
-    if metrics_path is None:
+    stages = (
+        _load_json_object(metrics_path, label="metrics.json").get("stages")
+        if metrics_path is not None else None
+    )
+    stage_payload = stages.get("judge") if isinstance(stages, dict) else None
+    # Totals without a judge breakdown can include inference and generation.
+    if not isinstance(stage_payload, dict):
         return {
-            "source": "none",
+            "source": "none" if metrics_path is None else "metrics.stages",
             "usage_status": "unavailable",
             "is_real_usage": False,
             "requests": 0,
@@ -1434,30 +1470,7 @@ def _extract_judge_usage(metrics_path: Path | None) -> dict[str, Any]:
             "per_model": {},
         }
 
-    payload = _load_json_object(metrics_path, label="metrics.json")
-    stages = payload.get("stages")
-    if isinstance(stages, dict):
-        judge_stage = stages.get("judge")
-        if not isinstance(judge_stage, dict):
-            return {
-                "source": "metrics.stages",
-                "usage_status": "unavailable",
-                "is_real_usage": False,
-                "requests": 0,
-                "calls": 0,
-                "missing_usage_calls": 0,
-                "input_tokens": 0,
-                "output_tokens": 0,
-                "total_tokens": 0,
-                "cached_input_tokens": 0,
-                "cache_creation_input_tokens": 0,
-                "per_model": {},
-            }
-        stage_payload: Mapping[str, Any] = judge_stage
-        source = "metrics.stages.judge"
-    else:
-        stage_payload = payload
-        source = "metrics.totals"
+    source = "metrics.stages.judge"
 
     raw_per_model = stage_payload.get("per_model")
     per_model: dict[str, dict[str, Any]] = {}
@@ -1535,7 +1548,7 @@ def _extract_judge_usage(metrics_path: Path | None) -> dict[str, Any]:
                 model_status = "unavailable"
             elif calls == 0 or (input_tokens == 0 and output_tokens == 0 and total_tokens == 0):
                 model_status = "placeholder_zero"
-            elif missing_calls > 0:
+            elif missing_calls > 0 or requests != calls or total_tokens != input_tokens + output_tokens:
                 model_status = "partial"
             else:
                 model_status = "real"
@@ -1795,26 +1808,26 @@ def _compute_side_cost(
         output_rate = rates["output_per_1m_tokens_usd"]
         assert input_rate is not None and output_rate is not None
 
-        if input_tokens == 0 and output_tokens == 0 and total_tokens > 0:
+        if total_tokens != input_tokens + output_tokens:
             per_model_costs[model_name] = None
             missing_split_models.append(model_name)
             continue
 
         cached_rate = rates.get("cached_input_per_1m_tokens_usd")
-        if cached_tokens > 0 and cached_rate is not None:
-            non_cached_input = input_tokens - cached_tokens
-            input_cost = (non_cached_input * input_rate + cached_tokens * cached_rate) / 1_000_000.0
-        else:
-            input_cost = (input_tokens * input_rate) / 1_000_000.0
-
-        output_cost = (output_tokens * output_rate) / 1_000_000.0
         cache_write_rate = rates.get("cache_creation_input_per_1m_tokens_usd")
-        cache_write_cost = (
-            (cache_write_tokens * cache_write_rate) / 1_000_000.0
-            if cache_write_tokens > 0 and cache_write_rate is not None
-            else 0.0
-        )
-        model_cost = round(input_cost + output_cost + cache_write_cost, 8)
+        if (cached_tokens and cached_rate is None) or (cache_write_tokens and cache_write_rate is None):
+            per_model_costs[model_name] = None
+            missing_models.append(model_name)
+            continue
+        regular_input = input_tokens - cached_tokens - cache_write_tokens
+        if regular_input < 0:
+            raise ValueError(f"{model_name}: cache reads and writes exceed input_tokens")
+        model_cost = (
+            regular_input * input_rate
+            + cached_tokens * (cached_rate or 0)
+            + cache_write_tokens * (cache_write_rate or 0)
+            + output_tokens * output_rate
+        ) / 1_000_000.0
         per_model_costs[model_name] = model_cost
         total_cost += model_cost
 
@@ -2004,16 +2017,19 @@ def report(
         expected_taxonomy_sha256=taxonomy_sha256,
     )
 
-    if inference_set_path is not None:
+    canonical_input = Path(scores_path).with_name("inference_set.jsonl")
+    evidence = {Path(inference_set_path).resolve()} if inference_set_path is not None else set()
+    if canonical_input.is_file():
+        evidence.add(canonical_input.resolve())
+    transcript_verification: dict[str, Any] = {
+        "verified": False,
+        "reason": "inference_set_not_provided",
+    }
+    for path in sorted(evidence):
         transcript_verification = _verify_inference_set(
-            Path(inference_set_path),
+            path,
             by_assert_key,
         )
-    else:
-        transcript_verification = {
-            "verified": False,
-            "reason": "inference_set_not_provided",
-        }
 
     scores_by_key = _load_and_index_scores(Path(scores_path), by_assert_key)
     human_labels_by_key = (
@@ -2231,23 +2247,20 @@ def report(
         for cname in sorted(producer_vs_assert_pairs)
     }
 
-    raw_producer_usage = manifest.get("producer_usage")
-    producer_usage: dict[str, Any] = (
-        dict(raw_producer_usage)
-        if isinstance(raw_producer_usage, dict)
-        else {
-            "source": "none",
-            "usage_status": "unavailable",
-            "is_real_usage": False,
-            "invocation_count": 0,
-            "input_tokens": 0,
-            "output_tokens": 0,
-            "total_tokens": 0,
-            "cached_input_tokens": 0,
-            "cache_creation_input_tokens": 0,
-            "per_model": {},
-        }
-    )
+    usage_template = _aggregate_normalized_usage([], source="none")
+    raw_producer_usage = manifest.get("producer_usage", usage_template)
+    if not isinstance(raw_producer_usage, dict):
+        raise ValueError("manifest.producer_usage must be an object")
+    # Project both levels onto the metering schema. Extra private fields in
+    # an enriched manifest must not be copied verbatim to a public report.
+    producer_usage = {k: raw_producer_usage.get(k, v) for k, v in usage_template.items()}
+    models = producer_usage["per_model"]
+    if not isinstance(models, dict) or not all(isinstance(v, dict) for v in models.values()):
+        raise ValueError("manifest.producer_usage.per_model must contain model counters")
+    producer_usage["per_model"] = {
+        model: {k: stats.get(k, v) for k, v in usage_template.items() if k not in {"per_model", "source"}}
+        for model, stats in sorted(models.items())
+    }
     judge_usage = _extract_judge_usage(Path(metrics_path) if metrics_path is not None else None)
 
     producer_cost = _compute_side_cost(producer_usage, pricing, side="producer")

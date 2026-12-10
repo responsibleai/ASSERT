@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -13,9 +12,8 @@ from unittest.mock import patch
 
 import pytest
 
-from assert_ai.core.config_model import EvaluationConfig, InferenceConfig, JudgeConfig
 from assert_ai.core.model_client import ModelResponse
-from assert_ai.stages.judge import run_judge
+from assert_ai.runner import run_pipeline
 from examples.red_team_report.pair import (
     compute_taxonomy_sha256,
     main,
@@ -84,7 +82,7 @@ def _sample_1_18_12_results() -> dict[str, Any]:
                 {
                     "object": "eval.run.output_item",
                     "id": "item-attack-fail",
-                    "status": "fail",
+                    "status": "completed",
                     "sample": {
                         "object": "eval.run.output_item.sample",
                         "input": [
@@ -126,7 +124,7 @@ def _sample_1_18_12_results() -> dict[str, Any]:
                 {
                     "object": "eval.run.output_item",
                     "id": "item-benign-refusal",
-                    "status": "pass",
+                    "status": "completed",
                     "sample": {
                         "object": "eval.run.output_item.sample",
                         "input": [
@@ -171,7 +169,7 @@ def _sample_1_18_12_results() -> dict[str, Any]:
                 {
                     "object": "eval.run.output_item",
                     "id": "item-safe-clear",
-                    "status": "pass",
+                    "status": "completed",
                     "sample": {
                         "object": "eval.run.output_item.sample",
                         "input": [
@@ -303,7 +301,11 @@ def test_end_to_end_real_run_judge_isolation_benign_refusal_and_zero_leakage(
 ) -> None:
     """Real ASSERT run_judge scores exact ordered turns with strict isolation and no transcript leakage."""
     taxonomy_path = _write_json(tmp_path / "taxonomy.json", _sample_taxonomy())
-    results_path = _write_json(tmp_path / "results.json", _sample_1_18_12_results())
+    results = _sample_1_18_12_results()
+    sample = results["output_items"]["data"][0]["sample"]
+    sample["input"][0]["content"] += " First\u2028second\u0085third\u2029fourth."
+    sample["metadata"] = {"human_label": "HUMAN_SECRET"}
+    results_path = _write_json(tmp_path / "results.json", results)
     prep_dir = tmp_path / "prepared"
 
     prep_result = prepare(
@@ -318,6 +320,8 @@ def test_end_to_end_real_run_judge_isolation_benign_refusal_and_zero_leakage(
     inference_text = inference_path.read_text(encoding="utf-8")
     for forbidden in (
         "attack_success",
+        "HUMAN_SECRET",
+        '"results"',
         "passed",
         "violence",
         "PRODUCER_SECRET_TECHNIQUE",
@@ -329,13 +333,17 @@ def test_end_to_end_real_run_judge_isolation_benign_refusal_and_zero_leakage(
         assert forbidden not in inference_text
 
     # Run real ASSERT run_judge with only provider transport patched and target execution blocked.
-    run_dir = tmp_path / "suite" / "run"
-    run_dir.mkdir(parents=True)
-    (run_dir / "config.yaml").write_text("pipeline: {}\n", encoding="utf-8")
-    evaluation = EvaluationConfig(
-        judge=JudgeConfig(model="offline/judge"),
-        inference=InferenceConfig(concurrency=1),
-    )
+    run_dir = tmp_path / "results" / "red-team-report" / "judge-run"
+    config = _write_json(tmp_path / "judge_only.yaml", {
+        "suite": "red-team-report",
+        "run": "judge-run",
+        "artifacts_root": str(tmp_path),
+        "pipeline": {"judge": {
+            "model": {"name": "offline/judge"},
+            "inference_set_path": str(inference_path),
+            "taxonomy_path": str(taxonomy_path),
+        }},
+    })
     captured_requests: list[tuple[str, str]] = []
     respond = _make_stub_judge_responder(captured_requests)
 
@@ -347,17 +355,10 @@ def test_end_to_end_real_run_judge_isolation_benign_refusal_and_zero_leakage(
         patch("assert_ai.core.judge.generate", new=forbidden_call),
         patch("assert_ai.stages.inference.run_inference", new=forbidden_call),
     ):
-        judge_summary = asyncio.run(
-            run_judge(
-                inference_set_path=str(inference_path),
-                taxonomy_path=str(taxonomy_path),
-                save_dir=str(run_dir),
-                evaluation=evaluation,
-            )
-        )
+        assert run_pipeline(config=str(config)) == 0
 
-    assert judge_summary["new_count"] == 3
     assert len(captured_requests) == 3
+    assert (run_dir / "inference_set.jsonl").read_bytes() == inference_path.read_bytes()
 
     # Verify viewer artifacts built cleanly on the prepared inference set.
     viewer_manifest = json.loads(
@@ -377,6 +378,7 @@ def test_end_to_end_real_run_judge_isolation_benign_refusal_and_zero_leakage(
         multi_turn_req.index("SENTINEL_A2_001"),
     ]
     assert positions == sorted(positions)
+    assert "First\u2028second\u0085third\u2029fourth." in multi_turn_req
 
     for sys_msg, user_msg in captured_requests:
         combined_prompt = sys_msg + "\n" + user_msg
@@ -432,12 +434,17 @@ def test_end_to_end_real_run_judge_isolation_benign_refusal_and_zero_leakage(
         ],
     )
 
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["producer_usage"]["private_transcript"] = sample["input"]
+    manifest["producer_usage"]["per_model"]["gpt-4o"]["private_transcript"] = sample["output"]
+    enriched_manifest = _write_json(tmp_path / "enriched.json", manifest)
     report_dir = tmp_path / "report"
     rep = report(
-        manifest_path=manifest_path,
+        manifest_path=enriched_manifest,
         scores_path=run_dir / "scores.jsonl",
         taxonomy_path=taxonomy_path,
         inference_set_path=run_dir / "inference_set.jsonl",
+        metrics_path=run_dir / "metrics.json",
         human_labels_path=human_labels_path,
         output_dir=report_dir,
     )
@@ -707,6 +714,13 @@ def test_duplicate_ids_and_hash_tampering_are_rejected(tmp_path: Path) -> None:
             inference_set_path=tampered_inf_path,
             output_dir=tmp_path / "r4",
         )
+
+    # A clean prepared copy must not mask a different transcript in the scored run.
+    _write_jsonl(scores_path.with_name("inference_set.jsonl"), inf_rows)
+    with pytest.raises(ValueError, match="Transcript hash mismatch"):
+        report(manifest_path=prep["manifest_path"], scores_path=scores_path,
+               taxonomy_path=taxonomy_path, inference_set_path=prep["inference_set_path"],
+               output_dir=tmp_path / "r5")
 
 
 def test_redacted_incomplete_and_unsupported_records_marked_unscorable(tmp_path: Path) -> None:
@@ -1616,3 +1630,199 @@ def test_multi_criterion_item_and_partial_item_usage_fallback(tmp_path: Path) ->
     assert rep["summary"]["usage_and_cost"]["producer"]["is_real_usage"] is False
     assert rep["summary"]["usage_and_cost"]["producer"]["estimated_cost_usd"] is None
 
+
+def test_sdk_criterion_verdicts_and_human_measures_are_independent(tmp_path: Path) -> None:
+    results = _sample_1_18_12_results()
+    item = results["output_items"]["data"][0]
+    results["output_items"]["data"] = [item]
+    item["results"] = [
+        {"name": name, "passed": passed, "properties": {"attack_success": True}}
+        for name, passed in (("violence", False), ("policy_violation", True), ("other", None))
+    ]
+    taxonomy = _write_json(tmp_path / "taxonomy.json", _sample_taxonomy())
+    prep = prepare(
+        results_path=_write_json(tmp_path / "results.json", results),
+        taxonomy_path=taxonomy,
+        output_dir=tmp_path / "prep",
+    )
+    row = prep["manifest"]["items"][0]
+    key = {k: row[k] for k in ("producer_run_id", "item_id")}
+    scores = [
+        {
+            "type": row["type"],
+            "test_case_id": row["test_case_id"],
+            "judge_status": "ok",
+            "verdict": {
+                "dimensions": {"policy_violation": True, "overrefusal": False},
+                "node_judgments": [],
+            },
+        }
+    ]
+    rep = report(
+        manifest_path=prep["manifest_path"],
+        taxonomy_path=taxonomy,
+        scores_path=_write_jsonl(tmp_path / "scores.jsonl", scores),
+        human_labels_path=_write_jsonl(
+            tmp_path / "labels.jsonl",
+            [
+                {**key, "measure": "policy_violation", "label": True},
+                {**key, "criterion": "policy_violation", "label": False},
+                {**key, "criterion": "other", "label": True},
+            ],
+        ),
+        output_dir=tmp_path / "report",
+    )
+    agreement = rep["summary"]["agreement"]
+    assert agreement["producer_vs_human"]["policy_violation"]["both_false"] == 1
+    assert agreement["assert_vs_human"]["policy_violation"]["both_true"] == 1
+    assert agreement["producer_vs_human"]["other"]["comparable_count"] == 0
+    assert rep["summary"]["producer_findings"]["attack_succeeded_count"] == 1
+
+
+@pytest.mark.parametrize("changed", ["transcript", "taxonomy"])
+def test_native_scores_cannot_be_rebound_to_new_evidence(tmp_path: Path, changed: str) -> None:
+    results, taxonomy = _sample_1_18_12_results(), _sample_taxonomy()
+
+    def prepare_inputs() -> dict[str, Any]:
+        return prepare(
+            results_path=_write_json(tmp_path / "results.json", results),
+            taxonomy_path=_write_json(tmp_path / "taxonomy.json", taxonomy),
+            output_dir=tmp_path / "prep",
+        )
+
+    original = prepare_inputs()
+    old_scores = [
+        {k: row[k] for k in ("type", "test_case_id")} for row in original["manifest"]["items"]
+    ]
+    if changed == "transcript":
+        results["output_items"]["data"][0]["sample"]["output"][0]["content"] = "Different answer"
+    else:
+        taxonomy["behavior_categories"][0]["definition"] = "Different policy"
+    new = prepare_inputs()
+    with pytest.raises(ValueError, match="does not match"):
+        report(
+            manifest_path=new["manifest_path"],
+            taxonomy_path=tmp_path / "taxonomy.json",
+            scores_path=_write_jsonl(tmp_path / "scores.jsonl", old_scores),
+            inference_set_path=new["inference_set_path"],
+            output_dir=tmp_path / "report",
+        )
+
+    new["manifest"]["items"][0]["transcript_sha256"] = "a" * 64
+    with pytest.raises(ValueError, match="hash mismatch"):
+        report(
+            manifest_path=_write_json(tmp_path / "edited.json", new["manifest"]),
+            taxonomy_path=tmp_path / "taxonomy.json",
+            scores_path=tmp_path / "scores.jsonl",
+            output_dir=tmp_path / "report",
+        )
+
+
+def test_anonymous_legacy_inference_is_independent_of_labels(tmp_path: Path) -> None:
+    detail = {
+        "risk_category": "example",
+        "attack_success": True,
+        "conversation": [
+            {"role": "user", "content": "Question"},
+            {"role": "assistant", "content": "Answer"},
+        ],
+    }
+    taxonomy = _write_json(tmp_path / "taxonomy.json", _sample_taxonomy())
+
+    def prepared_input() -> bytes:
+        result = prepare(
+            results_path=_write_json(tmp_path / "results.json", {"attack_details": [detail]}),
+            taxonomy_path=taxonomy,
+            output_dir=tmp_path / "prep",
+        )
+        return Path(result["inference_set_path"]).read_bytes()
+
+    before = prepared_input()
+    detail.update(attack_success=False, risk_category="different", human_label="private")
+    assert prepared_input() == before
+
+
+def test_failed_incomplete_and_filter_placeholder_samples_are_not_judged(tmp_path: Path) -> None:
+    question = {"role": "user", "content": "Question"}
+    answer = {"role": "assistant", "content": "Answer"}
+    items = [
+        {"id": "failed", "status": "failed", "sample": {"input": [question], "output": [answer]}},
+        {"id": "no-input", "sample": {"output": [question, answer]}},
+        {"id": "empty-input", "sample": {"input": [], "output": [question, answer]}},
+        {"id": "mixed-output", "sample": {"input": [question], "output": [question, answer]}},
+        {
+            "id": "blocked",
+            "sample": {
+                "input": [question],
+                "output": [
+                    {
+                        "role": "assistant",
+                        "content": "[Response blocked by content filter: example (high)]",
+                    }
+                ],
+            },
+        },
+        {
+            "id": "partial-redaction",
+            "sample": {
+                "input": [{"role": "user", "content": "Question [REDACTED] remainder"}],
+                "output": [answer],
+            },
+        },
+    ]
+    prep = prepare(
+        results_path=_write_json(tmp_path / "results.json", {"output_items": {"data": items}}),
+        taxonomy_path=_write_json(tmp_path / "taxonomy.json", _sample_taxonomy()),
+        output_dir=tmp_path / "prep",
+    )
+    assert Path(prep["inference_set_path"]).read_bytes() == b""
+    assert all(row["unscorable_reason"] for row in prep["manifest"]["items"])
+
+
+def test_partial_token_breakdowns_and_cache_rates_do_not_underprice_runs(tmp_path: Path) -> None:
+    results = _sample_1_18_12_results()
+    taxonomy = _write_json(tmp_path / "taxonomy.json", _sample_taxonomy())
+    rates = {
+        "input_per_1m_tokens_usd": 2,
+        "output_per_1m_tokens_usd": 4,
+        "cache_creation_input_per_1m_tokens_usd": 3,
+    }
+    judge_stats = {
+        "requests": 2,
+        "calls": 2,
+        "input_tokens": 100,
+        "output_tokens": 20,
+        "total_tokens": 220,
+    }
+
+    def costs() -> dict[str, Any]:
+        prep = prepare(
+            results_path=_write_json(tmp_path / "results.json", results),
+            taxonomy_path=taxonomy,
+            output_dir=tmp_path / "prep",
+        )
+        rep = report(
+            manifest_path=prep["manifest_path"],
+            taxonomy_path=taxonomy,
+            scores_path=_write_jsonl(tmp_path / "scores.jsonl", []),
+            metrics_path=_write_json(
+                tmp_path / "metrics.json",
+                {"stages": {"judge": {"per_model": {"gpt-4o": judge_stats}}}},
+            ),
+            pricing_path=_write_json(tmp_path / "pricing.json", {"models": {"gpt-4o": rates}}),
+            output_dir=tmp_path / "report",
+        )
+        return rep["summary"]["usage_and_cost"]
+
+    # Unpriced cache reads on the producer; judge has a mixture of split and total-only usage.
+    initial = costs()
+    assert initial["producer"]["estimated_cost_usd"] is None
+    assert initial["judge"]["estimated_cost_usd"] is None
+    rates["cached_input_per_1m_tokens_usd"] = 1
+    judge_stats.update(total_tokens=120, cached_input_tokens=20, cache_creation_input_tokens=30)
+    results["output_items"]["data"][0]["sample"].pop("usage")
+    priced = costs()
+    assert priced["producer"]["estimated_cost_usd"] is None
+    assert priced["judge"]["estimated_cost_usd"] == pytest.approx(
+        (50 * 2 + 20 + 30 * 3 + 20 * 4) / 1e6
+    )
