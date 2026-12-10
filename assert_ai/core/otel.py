@@ -858,8 +858,8 @@ def _append_import_message(
 def _import_tool_results(message: dict[str, Any]) -> list[tuple[str | None, str]]:
     """Normalize message-level and GenAI part-level execution receipts."""
     results = []
-    for field in ("parts", "content"):
-        parts = message.get(field)
+    for field_name in ("parts", "content"):
+        parts = message.get(field_name)
         if not isinstance(parts, list):
             continue
         for part in parts:

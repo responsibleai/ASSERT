@@ -302,6 +302,7 @@ def test_missing_evidence_remains_unscored(cohort):
     assert "trace_evidence_missing" in score["judge_error"]
     assert '"scoring_skipped": 1' in result.output
     assert json.loads((run / "manifest.json").read_text())["status"] == "failed"
+    assert json.loads((run / "metrics.json").read_text())["token_estimate"]["calls"] == 0
 
 
 def test_provider_failure_keeps_import_without_passing_score(cohort):
@@ -1580,3 +1581,40 @@ def test_repeated_occurrence_cannot_rebind_to_an_older_completed_capture(tmp_pat
     write_spans(path, [old, new, model, repeat_model])
     with pytest.raises(ValueError, match="Conflicting recorded results"):
         parse_otel_traces(path, include_inputs=True)
+
+
+def test_token_estimator_skips_missing_trace_evidence(cohort):
+    traces, _, raw = cohort
+    traces.write_text(
+        json.dumps(
+            {
+                "resourceSpans": [
+                    {
+                        "scopeSpans": [
+                            {
+                                "spans": [
+                                    span("empty", "CHAIN"),
+                                    span(
+                                        "present",
+                                        "LLM",
+                                        **{
+                                            "input.value": "Look up public docs.",
+                                            "output.value": "Here are the public docs.",
+                                        },
+                                    ),
+                                ]
+                            }
+                        ]
+                    }
+                ]
+            }
+        )
+    )
+    with patch("assert_ai.stages.judge.run_llm_judge", side_effect=deterministic_judge):
+        result = invoke(cohort)
+    assert result.exit_code == 1
+    run = Path(raw["results_dir"]) / "trace-suite/run-1"
+    metrics = json.loads((run / "metrics.json").read_text())
+    estimate = metrics["token_estimate"]
+    assert estimate["calls"] == 1
+    assert estimate["stages"]["judge"]["calls"] == 1
