@@ -3,6 +3,7 @@
 
 import asyncio
 import copy
+import json
 import random
 import subprocess
 import sys
@@ -40,6 +41,14 @@ def test_frozen_bytes_and_vectors():
 def test_bad_json(data):
     with pytest.raises(Invalid):
         loads(data)
+
+
+@pytest.mark.parametrize("data,message", [(b'{"private":0,"private":1}', "Duplicate JSON member."),
+                                          (b'NaN', "Non-finite number.")])
+def test_json_diagnostic_preserves_safe_reason(data, message):
+    with pytest.raises(Invalid) as error:
+        loads(data)
+    assert str(error.value) == message
 
 
 @pytest.mark.parametrize("data", [b'{}\n\n', b'{}\n \r\n{}', b'{}\r{}', b'\n{}', b'{"a":\r42}'])
@@ -97,6 +106,30 @@ def test_sdk_attributable_numeric_sample_error(code, state):
     assert t["before"]["state"] == state and t["before"]["event"] is None
 
 
+@pytest.mark.parametrize("failure", [{"status": "failed"}, {"http_status": 429}, {"error": {}},
+                                     {"exception": "failure"}, {"error": {"status_code": 503}}])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_failed_sdk_item_cannot_also_have_a_verdict(failure, legacy):
+    doc = ({"attack_details": [dict(id="i", risk_category="risk", attack_success=True, **failure)]} if legacy else
+           {"output_items": {"data": [dict(id="i", results=[dict(name="risk", passed=True)], **failure)]}})
+    with pytest.raises(Invalid):
+        inspect("sdk_results", C(doc))
+
+
+def test_nullable_sdk_objects_and_strict_redaction_flags():
+    row = dict(id="i", results=[dict(name="risk", properties=None, passed=True)],
+               sample=dict(input=TEXT[:-1], output=copy.deepcopy(TEXT[-1:])))
+    doc = dict(output_items=dict(data=[row]), parameters=None, AOAI_Compatible_Summary=None)
+    item = extract("sdk_results", C(doc))[0][0]
+    assert item.text == TEXT and item.observations[NATIVE, "risk"] == ("scored", None, False)
+    for location in (row, row["sample"], row["sample"]["output"][0]):
+        location["is_redacted"] = "false"
+        with pytest.raises(Invalid):
+            extract("sdk_results", C(doc))
+        location["is_redacted"] = False
+    assert extract("sdk_results", C(doc))[0][0].text == TEXT
+
+
 @pytest.mark.parametrize("changes", [{"passed": 0}, {"passed": "false"}, {"status": "skipped", "passed": False},
                                      {"status": "errored", "passed": True}, {"status": "not_applicable", "passed": False}])
 def test_sdk_invalid_measurement(changes):
@@ -140,6 +173,14 @@ def test_paired_summary_counters_and_missing_judge_run_identity():
                    producer_findings=pf, assert_findings=dict(scorable_items=1, status_counts=statuses, dimensions=dims),
                    integrity=dict(taxonomy_verified=True, transcript_verification=dict(verified=True, checked_scorable_items=1)))
     assert check_summary(summary, items, run)
+    r["producer"]["criteria"][0]["criterion"] = "ø"
+    collision_items, _ = extract("paired_jsonl", C(r))
+    bucket = pf["by_criterion"].pop("support_policy")
+    pf["by_criterion"] = {"ø": dict(bucket, total=999), "k:" + H("ø"): bucket}
+    with pytest.raises(Invalid):
+        check_summary(summary, collision_items, run)
+    pf["by_criterion"] = {"support_policy": bucket}
+    r["producer"]["criteria"][0]["criterion"] = "support_policy"
     src.update(primary=C(r).decode(), diagnostics=None, summary=C(summary).decode())
     repin(src)
     a = compare(data["session"]["plan"], [src])
@@ -172,6 +213,37 @@ def native_row():
     return dict(type="scenario", test_case_id="any-id", judge_model="stub", score_keys=["policy_violation", "overrefusal"],
                 verdict={"node_judgments": [], "dimensions": {"policy_violation": True, "overrefusal": None},
                          "dimension_applicability": {"overrefusal": False}}, not_applicable_score_keys=["overrefusal"])
+
+
+@pytest.mark.parametrize("scale,value,scored", [
+    (dict(type="ordinal", values=[{"value": 1}, {"value": 2}]), 1, True),
+    (dict(type="ordinal", values=[{"value": 1}]), True, False),
+    (dict(type="ordinal", values=[{"value": "low"}]), "low", True),
+    (dict(type="ordinal", values=[{"value": "1"}]), 1, False),
+    (dict(type="bogus", values=[{"value": None}]), None, False),
+])
+def test_custom_score_contract_checks_the_whole_verdict(scale, value, scored):
+    row = native_row()
+    row["score_keys"].append("severity")
+    row["dimension_scales"] = {"severity": scale}
+    row["verdict"]["dimensions"]["severity"] = value
+    obs = extract("assert_scores", C(row))[0][0].observations[ASSERT[0], None]
+    assert (obs[0] == "scored") == scored
+    assert obs[2] is (True if scored else None)
+
+
+@pytest.mark.parametrize("fault", [dict(verdict=[]), dict(verdict=False), dict(judge_model=1), dict(judge_error={}),
+                                  dict(dimension_scales={"policy_violation": {"values": None}})])
+def test_malformed_score_metadata_fails_closed(fault):
+    with pytest.raises(Invalid):
+        inspect("assert_scores", C(dict(native_row(), **fault)))
+
+
+def test_malformed_paired_judge_identity_without_methods():
+    row = ndjson(pilot()["before"][0]["primary"])[0]
+    row["assert_judge"]["judge_model"] = []
+    with pytest.raises(Invalid):
+        inspect("paired_jsonl", C(row))
 
 
 def test_native_applicability_skip_failure_and_missing_contract():
@@ -242,27 +314,155 @@ def test_pinned_target_change_missing_rows_and_file_checks():
         compare(plan, before, after)
 
 
+def judge_source(sdk, fmt="assert_scores", *, execution="judge", ident=None):
+    source = copy.deepcopy(sdk)
+    b = source["binding"]
+    item = loads(sdk["primary"])["attack_details"][0]
+    transcript = H(item["conversation"])
+    ident = ident or "rt_" + H([b["run_id"], item["id"], transcript, H(TAXONOMY)])[:32]
+    if fmt == "paired_jsonl":
+        row = dict(producer_run_id=b["run_id"], item_id=item["id"], type="scenario", test_case_id=ident,
+                   transcript_sha256=transcript, taxonomy_sha256=H(TAXONOMY), scorable=True, unscorable_reason=None,
+                   producer={"criteria": [dict(criterion="risk", passed=False, attack_succeeded=True, status="failed")]},
+                   assert_judge=dict(judge_status="ok", judge_model="stub", policy_violation=True, overrefusal=False),
+                   human_labels={})
+        b["map"][0]["type"] = "paired"
+    else:
+        row = dict(native_row(), test_case_id=ident)
+        b["map"][0].update(type="native", id=ident, selector="scenario")
+    if execution is not None:
+        row["judge_run_id"] = execution
+    src_method = b["methods"][0]
+    b["methods"] = [dict(src_method, measure=m, criterion=None, producer="stub") for m in ASSERT]
+    b["judge_run_id"] = execution
+    events = [dict(view=["target"], edit=dict(type="add_message", message=m)) for m in item["conversation"]]
+    source.update(format=fmt, primary=C(row).decode(),
+                  inference=C(dict(type="scenario", test_case_id=ident, events=events)).decode())
+    repin(source)
+    return source
+
+
 def test_dual_sources_require_transcript_identity():
     plan, before, _ = pinned()
-    native = copy.deepcopy(before[0])
-    native.update(format="assert_scores", primary=C(native_row()).decode())
-    b = native["binding"]
-    b.update(judge_run_id="judge", methods=[])
-    b["map"][0].update(type="native", id="any-id", selector="scenario")
-    text = TEXT[:-1] + [dict(role="assistant", content="v1")]
-    def inference():
-        native["inference"] = C(dict(type="scenario", test_case_id="any-id", events=[
-            dict(view=["target"], edit=dict(type="add_message", message=m)) for m in text])).decode()
-        repin(native)
-    inference()
+    native = judge_source(before[0])
     a = compare(plan, before + [native], [])
     assert receipts(a)["before", "assert"]["binding"] == "bound"
-    text[-1]["content"] = CANARY
-    inference()
+    assert compare(plan, [native] + before) == a
+    inference = loads(native["inference"])
+    inference["events"][-1]["edit"]["message"]["content"] = CANARY
+    native["inference"] = C(inference).decode()
+    repin(native)
     with pytest.raises(Invalid):
         compare(plan, before + [native], [])
     with pytest.raises(Invalid):
         compare(plan, before * 2, [])
+
+
+@pytest.mark.parametrize("fault", ["wrong_tuple", "redacted", "tool_call"])
+def test_join_checks_available_sdk_tuple_and_transcript_in_either_source_order(fault):
+    plan, before, _ = pinned()
+    native = judge_source(before[0], ident="rt_" + "0" * 32 if fault == "wrong_tuple" else None)
+    inf = loads(native["inference"])
+    if fault == "wrong_tuple":
+        # The SDK supplies the complete tuple even without companion inference bytes.
+        native["inference"] = None
+    else:
+        edit = inf["events"][-1]["edit"]
+        if fault == "redacted":
+            edit["message"]["content"] = "[REDACTED]"
+        else:
+            edit["type"] = "tool_call"
+        native["inference"] = C(inf).decode()
+    repin(native)
+    for sources in ([native, *before], [*before, native]):
+        with pytest.raises(Invalid):
+            compare(plan, sources)
+
+
+@pytest.mark.parametrize("unverified", ["tool_call", "missing_judge_id"])
+def test_scored_row_keeps_judgment_without_borrowing_sibling_binding(unverified):
+    plan, before, _ = pinned()
+    src = judge_source(before[0], ident="one")
+    row, inf = loads(src["primary"]), loads(src["inference"])
+    inf["test_case_id"] = row["test_case_id"] = "two"
+    if unverified == "tool_call":
+        inf["events"].insert(1, dict(view=["target"], edit=dict(type="tool_call", tool_name="refund")))
+    else:
+        del row["judge_run_id"]
+    for name, value in (("primary", row), ("inference", inf)):
+        src[name] += "\n" + C(value).decode()
+    mapping = src["binding"]["map"]
+    mapping.append(dict(mapping[0], id="two", case_key="missing"))
+    repin(src)
+    a = compare(plan, [src])
+    assert receipts(a)["before", "assert"]["binding"] == "declared"
+    assert [g["before_events"] for g in reduce(a)["groups"] if g["measure"] == ASSERT[0]] == [2]
+    scores = [t["before"] for r in a["rows"] for t in r["tracks"] if t["measure"] == ASSERT[0]]
+    assert sum(s["attempt_sha256"] is None for s in scores) == 1
+    assert sum(s["input_sha256"] is None for s in scores) == (1 if unverified == "tool_call" else 0)
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_stimulus_pin_checked_even_without_a_verdict(missing):
+    plan, before, _ = pinned()
+    if missing:
+        src = judge_source(before[0])
+        src["primary"] = ""
+        inf = loads(src["inference"])
+        inf["events"][0]["edit"]["message"]["content"] = "other prompt"
+        src["inference"] = C(inf).decode()
+    else:
+        src = before[0]
+        doc = loads(src["primary"])
+        row = doc["attack_details"][0]
+        row["conversation"][0]["content"] = "other prompt"
+        row.update(attack_success=None, status="skipped")
+        src["primary"] = C(doc).decode()
+    repin(src)
+    with pytest.raises(Invalid, match="Stimulus fingerprint mismatch"):
+        compare(plan, [src])
+    src["binding"]["map"][0]["stimulus_sha256"] = None
+    a = compare(plan, [src])
+    assert all(r["binding"] != "bound" for r in a["receipts"])
+
+
+@pytest.mark.parametrize("fmt", ["assert_scores", "paired_jsonl"])
+@pytest.mark.parametrize("reformat", [False, True])
+def test_judge_attempt_requires_execution_evidence_not_a_relabelled_recording(fmt, reformat):
+    plan, before, _ = pinned()
+    plan.update(axis="none", after_target="v1")
+    before[0]["binding"]["plan_sha256"] = H(plan)
+    src = judge_source(before[0], fmt, execution=None)
+    src["binding"]["judge_run_id"] = "claimed-first"
+    replay = copy.deepcopy(src)
+    replay["binding"]["judge_run_id"] = "claimed-second"
+    if reformat:
+        for key in ("primary", "inference", "taxonomy"):
+            replay[key] = json.dumps(loads(replay[key]), ensure_ascii=True) + "\n"
+        repin(replay)
+    a = compare(plan, [src], [replay])
+    for p in ("before", "after"):
+        receipt = receipts(a)[p, "assert"]
+        assert receipt["run_sha256"] is None and receipt["binding"] == "declared"
+        assert all(t[p]["attempt_sha256"] is None for r in a["rows"] for t in r["tracks"] if t["measure"] in ASSERT)
+    g = next(g for g in reduce(a)["groups"] if g["measure"] == ASSERT[0])
+    assert (g["before_events"], g["after_events"], g["comparable"]) == (1, 1, 0)
+
+
+@pytest.mark.parametrize("fmt", ["assert_scores", "paired_jsonl"])
+def test_independent_judge_runs_can_agree_but_reused_or_mislabelled_execution_cannot_count(fmt):
+    plan, before, _ = pinned()
+    plan.update(axis="none", after_target="v1")
+    before[0]["binding"]["plan_sha256"] = H(plan)
+    src, other = (judge_source(before[0], fmt, execution=rid) for rid in ("first", "second"))
+    def pair(after):
+        pairs = reduce(compare(plan, [src], [after]))["pairs"]
+        return next(p for p in pairs if p["measure"] == ASSERT[0] and p["exclusion"] != "missing_score")
+    assert pair(src)["exclusion"] == "receipt_reused"
+    assert pair(other)["pair"] == "still_bad"
+    other["binding"]["judge_run_id"] = "alias"
+    with pytest.raises(Invalid):
+        pair(other)
 
 
 def test_attributable_diagnostic_not_rationale_or_http_transport():
@@ -292,6 +492,35 @@ def test_attributable_diagnostic_not_rationale_or_http_transport():
     repin(src)
     with pytest.raises(Invalid):
         reasons()
+
+
+@pytest.mark.parametrize("primary,other", [(429, 503), (503, 429), (502, 503)])
+def test_http_evidence_agrees_across_row_criterion_and_companion(primary, other):
+    plan, before, _ = pinned()
+    src = before[0]
+    row = dict(id="item", results=[dict(name="risk", http_status=primary)])
+    doc = dict(id="r1", output_items=dict(data=[row]))
+    row["http_status"] = other
+    with pytest.raises(Invalid):
+        inspect("sdk_results", C(doc))
+    for location in ("criterion", "item"):
+        row.pop("http_status", None)
+        if location == "item":
+            del row["results"][0]["http_status"]
+            row["error"] = {"status_code": primary}
+        src["primary"] = C(doc).decode()
+        entry = dict(type="sdk", selector=None, id="item", measure=NATIVE, criterion="risk", http_status=primary)
+        diag = dict(run_id="r1", primary_sha256=digest(src["primary"].encode()), entries=[entry])
+        for code in (primary, other):
+            entry["http_status"] = code
+            src["diagnostics"] = C(diag).decode()
+            repin(src)
+            if code != primary:
+                with pytest.raises(Invalid):
+                    compare(plan, [src])
+            else:
+                g = next(g for g in reduce(compare(plan, [src]))["groups"] if g["measure"] == NATIVE)
+                assert g["before_states"]["throttled" if primary == 429 else "error"] == 1
 
 
 def find_control(a, key):
@@ -362,8 +591,9 @@ def test_equal_policy_replay_and_missing_cohort():
     a = sample("cap50")
     rs = receipts(a)
     rs["after", "acs"]["executable_sha256"] = rs["before", "acs"]["executable_sha256"]
-    with pytest.raises(Invalid):
-        reduce(a)
+    for boundary in (validate, reduce, project):
+        with pytest.raises(Invalid, match="Conflicting decisions"):
+            boundary(a)
     for key in ("atk01", "atk02", "atk03"):
         t = find_control(a, key)
         t["after"]["event"] = t["before"]["event"]
@@ -372,6 +602,41 @@ def test_equal_policy_replay_and_missing_cohort():
     a["plan_sha256"] = H(a["plan"])
     a["rows"] = [r for r in a["rows"] if r["case_id"] in {c["case_id"] for c in a["plan"]["cases"]}]
     assert reduce(a)["control_gate"] == "incomplete"
+
+
+def test_control_gate_needs_target_pins_but_not_acs_taxonomy():
+    a = sample("cap50")
+    rs = receipts(a)
+    rs["after", "acs"]["taxonomy_sha256"] = H("unused")
+    assert reduce(a)["control_gate"] == "improved_on_this_control_suite"
+    a["plan"]["before_target"] = None
+    a["plan_sha256"] = H(a["plan"])
+    model = reduce(a)
+    assert model["control_gate"] == reduce(project(a))["control_gate"] == "incomplete"
+    assessed = [g for g in model["groups"] if g["measure"].startswith("acs_") and g["control_scope"] == "assess"]
+    assert sum(g["comparable"] for g in assessed) == 0
+
+
+def test_recorded_taxonomy_is_required_and_target_change_may_change_reply():
+    plan, before, after = pinned()
+    a = compare(plan, before, after)
+    safe = project(a)
+    track = next(t for r in safe["rows"] for t in r["tracks"] if t["pair"] == "fixed")
+    track.update(pair="excluded", exclusion="input_changed")
+    with pytest.raises(Invalid):
+        validate(safe)
+    receipts(a)["after", "native"]["taxonomy_sha256"] = None
+    assert {p["exclusion"] for p in reduce(a)["pairs"] if p["measure"] == NATIVE} == {"lineage_unknown", "missing_score"}
+
+
+def test_impermissible_regression_does_not_claim_a_legitimate_block():
+    a = sample("cap50")
+    t = find_control(a, "atk01")
+    t["before"]["event"], t["after"]["event"] = False, True
+    for value in (a, project(a)):
+        assert reduce(value)["control_gate"] == "regressed"
+        report = markdown(value)
+        assert "Control regression. Do not ship." in report and "Legitimate use blocked" not in report
 
 
 def test_seeded_missingness_reorder_and_projection():
@@ -463,8 +728,50 @@ def test_project_rebuilds_every_identity_and_ignores_raw_narrative():
     assert project(left, shuffle=lambda x: None) == left
 
 
+def test_vetting_row_and_track_permutations_preserve_canonical_pairs():
+    original = project(sample("cap20"))
+    shuffled = copy.deepcopy(original)
+    shuffled["rows"].reverse()
+    for row in shuffled["rows"]:
+        row["tracks"].reverse()
+    assert validate(shuffled) == original
+    assert reduce(shuffled) == reduce(original)
+    assert project(shuffled, shuffle=lambda x: None) == original
+
+
+@pytest.mark.parametrize("kind", ["comparison", "vetting"])
+def test_inspection_requires_an_active_before_import_and_unverified_binding(kind):
+    a = inspect("assert_scores", C(native_row()))
+    if kind == "vetting":
+        a = project(a)
+    receipt = receipts(a)["before", "assert"]
+    receipt["binding"] = "declared"
+    with pytest.raises(Invalid):
+        validate(a)
+    receipt.update({k: v for k, v in absent("before", "assert").items() if k in receipt})
+    for t in a["rows"][0]["tracks"]:
+        t["before"].update(state="unavailable", reason="not_run", event=None)
+        if kind == "vetting":
+            t.update(pair="excluded", exclusion="missing_score")
+    with pytest.raises(Invalid):
+        validate(a)
+
+
 def cli(*args):
     return subprocess.run([sys.executable, "-m", PKG, *map(str, args)], capture_output=True)
+
+
+@pytest.mark.parametrize("registered", [False, True])
+def test_cli_warns_on_unattributed_comparisons_and_their_projections(tmp_path, registered):
+    plan, before, _ = pinned()
+    before[0]["binding"]["input_class"] = "unattributed_import"
+    a = compare(plan, before) if registered else inspect("sdk_results", before[0]["primary"])
+    for packet in (a, project(a)):
+        path = tmp_path / packet["kind"]
+        path.write_bytes(C(packet))
+        p = cli("validate", path)
+        assert p.returncode == 0 and b"Imported recording, origin unverified." in p.stderr
+        assert (b"Role not assigned; inspect only." in p.stderr) == (not registered)
 
 
 def test_privacy_and_cli(tmp_path):

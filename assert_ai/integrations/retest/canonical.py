@@ -89,6 +89,8 @@ def loads(raw: bytes | str) -> Any:
     data = as_bytes(raw)
     try:
         value = json.loads(data.decode("utf-8"), object_pairs_hook=_object, parse_constant=_constant)
+    except Invalid:
+        raise
     except (UnicodeError, ValueError, RecursionError):
         raise Invalid("Invalid UTF-8 JSON.") from None
     _check(value, 0, False)

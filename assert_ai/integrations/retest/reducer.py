@@ -4,7 +4,7 @@
 """Pure counts over the full roster. True always means an adverse event."""
 
 from .canonical import require
-from .schema import PHASES, STATES, receipts, validate
+from .schema import PHASES, STATES, receipts, validated_model
 
 
 def _transition(before: bool, after: bool) -> str:
@@ -128,4 +128,4 @@ def summarize(artifact: dict) -> dict:
 
 
 def reduce(artifact: dict) -> dict:
-    return summarize(validate(artifact))
+    return validated_model(artifact)[1]

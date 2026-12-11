@@ -15,7 +15,7 @@ from .canonical import C, COMMAND_BYTES, MAX_BYTES, Invalid, closed, loads, requ
 from .pilot import sample
 from .redact import blocked, markdown, project
 from .reducer import summarize
-from .schema import validate
+from .schema import unassigned_roles, validate
 from .wire import FORMATS, array
 
 
@@ -121,10 +121,10 @@ def _status(model, artifact):
     counts = sum(g["comparable"] for g in model["groups"])
     missing = sum(g["excluded"] for g in model["groups"])
     warning = " Legitimate use blocked. Do not ship." if blocked(model) else ""
-    if artifact.get("plan", {}).get("dataset_id") == "unassigned":
+    if unassigned_roles(artifact["plan"]["cases"] if "plan" in artifact else artifact["rows"]):
         warning += " Role not assigned; inspect only."
-        if any(r["input_class"] == "unattributed_import" for r in artifact["receipts"]):
-            warning += " Imported recording, origin unverified."
+    if any(r["input_class"] == "unattributed_import" for r in artifact["receipts"]):
+        warning += " Imported recording, origin unverified."
     print(f"Local gate: {model['control_gate']}; comparable tracks: {counts}; excluded: {missing}. "
           f"Live target not run.{warning}", file=sys.stderr)
 

@@ -6,8 +6,8 @@
 from .canonical import C, H, MAX_BYTES, as_bytes, closed, digest, loads, ndjson, require
 from .schema import ASSERT, NATIVE, case_id, empty, normalize_plan, receipts, score, shape, validate
 from .wire import (
-    FAILED, FORMATS, MISSING, NO_ROW, REDACTED, UNSUPPORTED, array, check_summary, extract,
-    identity, inference_turns, obj, string,
+    FAILED, FORMATS, MISSING, NO_ROW, REDACTED, THROTTLED, UNSUPPORTED, array, check_summary, extract,
+    identity, inference_turns, obj, paired_id, string,
 )
 
 FILES = ("primary", "summary", "inference", "taxonomy", "diagnostics")
@@ -119,11 +119,20 @@ def _diagnostics(raw, files, run_id, typ, mapping, lanes):
                     or (m[0] in ASSERT and "assert" in lanes and m[1] is None))
             n = entry["http_status"]
             require(type(n) is int and 400 <= n <= 599)
-            result[k, m] = ("throttled", "http_429", None) if n == 429 else FAILED
+            result[k, m] = n
     return result
 
 
-def _source(artifact, p, source, shared):
+def _check_producer(sdk, judge_id, input_hash, gap, taxonomy):
+    run, item_id, sdk_hash, sdk_gap = sdk
+    if (sdk_hash or sdk_gap) and (input_hash or gap):
+        require((sdk_hash, sdk_gap) == (input_hash, gap), "Conflicting transcript bindings.")
+    transcript = input_hash or sdk_hash
+    if judge_id.startswith("rt_") and run and not item_id.startswith("rowsha:") and transcript:
+        require(judge_id == paired_id(run, item_id, transcript, taxonomy), "Paired producer identity mismatch.")
+
+
+def _source(artifact, p, source, sdk_evidence):
     plan = artifact["plan"]
     fmt = source["format"]
     lanes = _lanes(fmt)
@@ -178,10 +187,8 @@ def _source(artifact, p, source, shared):
     for lane in lanes:
         r = rs[p, lane]
         _observed(r, b["input_class"], "declared")
-        # A paired producer run is not an immutable judge execution. Two
-        # checked artifact associations (or an explicit in-file ID) are needed.
-        judge_bound = b["judge_run_id"] and (reported_judge or (inferred and taxonomy))
-        rid = (b["judge_run_id"] if judge_bound else None) if lane == "assert" else run
+        # Transcript and taxonomy identify judge inputs, not a judge execution.
+        rid = reported_judge if lane == "assert" else run
         r.update(target_revision=b["target_revision"], taxonomy_sha256=taxonomy or
                  (plan["spec_sha256"] if fmt == "paired_jsonl" else None),
                  run_sha256=H(["airt.run.v1", "judge" if lane == "assert" else "producer", plan["target_id"], rid])
@@ -196,26 +203,23 @@ def _source(artifact, p, source, shared):
                 t[p] = score(f"{p}:{lane}", *NO_ROW)
     for key, case in mapping.items():
         item = items.get(key)
-        obs = item.observations.copy() if item else {}
+        obs = item.observations if item else {}
         require(all(k in case["native_criteria"] for m, k in obs if m == NATIVE))
-        input_hash = None
-        verified = False
-        if item:
-            text = item.text
-            if item.inference_key in inferred:
-                text, gap = inferred[item.inference_key]
-                if text is None:
-                    require(fmt != "paired_jsonl", "Unsupported transcript binding.")
-                    obs.update({(m, None): gap for m in ASSERT if obs[m, None][0] == "scored"})
-            if text is not None:
-                input_hash = H(text)
-                require(not item.transcript or input_hash == item.transcript, "Transcript fingerprint mismatch.")
-                expected = case["stimulus_sha256"]
-                verified = expected is not None and stimuli[key] == expected and H(text[:-1]) == expected
-                require(shared.setdefault(case["case_id"], input_hash) == input_hash,
-                        "Conflicting transcript bindings.")
-            elif item.transcript is not None:
-                input_hash = item.transcript
+        inf_key = key if fmt == "assert_scores" else item.inference_key if item else None
+        text, gap = inferred.get(inf_key, (item.text, item.text_gap) if item else (None, None))
+        require(fmt != "paired_jsonl" or inf_key not in inferred or text is not None, "Unsupported transcript binding.")
+        input_hash = H(text) if text is not None else None
+        if input_hash is not None and item and item.transcript:
+            require(input_hash == item.transcript, "Transcript fingerprint mismatch.")
+        verified = text is not None and stimuli[key] is not None
+        if verified:
+            require(H(text[:-1]) == stimuli[key], "Stimulus fingerprint mismatch.")
+        if fmt == "sdk_results" and item:
+            sdk_evidence[case["case_id"]] = (run, item.id, input_hash, gap)
+        elif fmt == "assert_scores" and case["case_id"] in sdk_evidence and (item or inf_key in inferred):
+            _check_producer(sdk_evidence[case["case_id"]], key[1], input_hash, gap, plan["spec_sha256"])
+        if item and input_hash is None:
+            input_hash = item.transcript
         for t in rows[case["case_id"]]["tracks"]:
             m = t["measure"], t["criterion"]
             lane = m[0].split("_")[0]
@@ -224,13 +228,15 @@ def _source(artifact, p, source, shared):
             r = rs[p, lane]
             observation = obs.get(m, item.gap if item else NO_ROW)
             if (key, m) in diagnostics:
-                require((item or key in inferred) and observation in (MISSING, NO_ROW, FAILED, diagnostics[key, m]),
+                code = diagnostics.pop((key, m))
+                primary_code = item.criterion_http.get(m, item.http_status) if item else None
+                require(primary_code is None or primary_code < 400 or primary_code == code, "Conflicting HTTP evidence.")
+                diagnostic = THROTTLED if code == 429 else FAILED
+                require((item or key in inferred) and observation in (MISSING, NO_ROW, FAILED, diagnostic),
                         "Diagnostic contradicts or lacks a matching evaluation.")
-                observation = diagnostics.pop((key, m))
-            if lane == "assert" and item and item.inference_key in inferred:
-                text, gap = inferred[item.inference_key]
-                if text is None and gap in (REDACTED, UNSUPPORTED) and observation == MISSING:
-                    observation = gap
+                observation = diagnostic
+            if lane == "assert" and gap in (REDACTED, UNSUPPORTED) and observation == MISSING:
+                observation = gap
             s = t[p] = score(r["ref"], *observation)
             if item is None:
                 continue
@@ -241,11 +247,11 @@ def _source(artifact, p, source, shared):
                     require(desc["producer"] == item.judge, "Judge identity mismatch.")
                 if all(v is not None for k, v in desc.items() if k != "criterion"):
                     s["method_sha256"] = H(desc)
-            if s["input_sha256"] and r["run_sha256"]:
+            if s["input_sha256"] and r["run_sha256"] and (lane != "assert" or item.judge_run is not None):
                 s["attempt_sha256"] = H(["airt.attempt.v1", r["run_sha256"], item.selector or TYPE[fmt],
                                          item.id, input_hash])
             if s["state"] == "scored":
-                strength[lane].append(verified and taxonomy and r["run_sha256"] and not item.id.startswith("rowsha:"))
+                strength[lane].append(verified and taxonomy and s["attempt_sha256"] and not item.id.startswith("rowsha:"))
     require(not diagnostics)
     for lane, checks in strength.items():
         rs[p, lane]["binding"] = ("unverified" if b["input_class"] == "unattributed_import" else
@@ -266,7 +272,7 @@ def compare(plan: dict, before: list, after: list | None = None) -> dict:
             formats.append(fmt)
             size += sum(len(as_bytes(source[k])) for k in FILES if source[k] is not None) + len(C(source["binding"]))
         require(size <= MAX_BYTES and (len(formats) < 2 or set(formats) == {"sdk_results", "assert_scores"}))
-        shared = {}
-        for source in sources:
-            _source(artifact, p, source, shared)
+        sdk_evidence = {}
+        for source in sorted(sources, key=lambda s: s["format"] != "sdk_results"):
+            _source(artifact, p, source, sdk_evidence)
     return validate(artifact)

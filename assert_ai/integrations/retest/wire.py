@@ -19,6 +19,7 @@ SKIPPED = ("unscored", "skipped", None)
 REDACTED = ("unscored", "redacted", None)
 UNSUPPORTED = ("unscored", "unsupported", None)
 FAILED = ("error", "runtime_failure", None)
+THROTTLED = ("throttled", "http_429", None)
 NA = ("not_applicable", "explicit_na", None)
 NO_ROW = ("unavailable", "no_matching_row", None)
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,95}\Z")
@@ -33,6 +34,10 @@ def string(x: Any) -> str:
 def obj(x: Any) -> dict:
     require(type(x) is dict)
     return x
+
+
+def _optional_obj(x: Any) -> dict:
+    return {} if x is None else obj(x)
 
 
 def array(x: Any, limit: int) -> list:
@@ -51,8 +56,18 @@ def criterion(name: str) -> str:
     return name if ID.fullmatch(name) else "k:" + H(name)
 
 
+def paired_id(run, item_id, transcript, taxonomy):
+    return "rt_" + H([run, item_id, transcript, taxonomy])[:32]
+
+
 def _row_id(raw, *ids):
     return identity(*ids) or "rowsha:" + H(raw)
+
+
+def _redacted(*sources):
+    flags = [source[k] for source in sources for k in ("redacted", "is_redacted") if k in source]
+    require(all(type(flag) is bool for flag in flags), "Invalid redaction flag.")
+    return any(flags)
 
 
 def turns(messages: Any):
@@ -64,7 +79,7 @@ def turns(messages: Any):
         if not isinstance(m, dict):
             return None, UNSUPPORTED
         content = m.get("content")
-        if m.get("redacted") or m.get("is_redacted") or (isinstance(content, str) and MASK.search(content)):
+        if _redacted(m) or (isinstance(content, str) and MASK.search(content)):
             return None, REDACTED
         if (m.get("role") not in ("system", "user", "assistant") or not isinstance(content, str)
                 or not content.strip() or content.startswith("[Response blocked by ")
@@ -101,6 +116,7 @@ class Item:
     selector: str | None = None
     run: str | None = None
     text: list | None = None
+    text_gap: Observation | None = None
     transcript: str | None = None
     gap: Observation = MISSING
     taxonomy: str | None = None
@@ -109,6 +125,8 @@ class Item:
     judge_status: str | None = None
     judge_run: str | None = None
     unscorable: str | None = None
+    http_status: int | None = None
+    criterion_http: dict[tuple, int] = field(default_factory=dict)
     observations: dict[tuple, Observation] = field(default_factory=dict)
 
 
@@ -140,18 +158,22 @@ def _http(observation, code):
     if code < 400:
         return observation
     require(observation in (MISSING, FAILED), "Conflicting diagnostic and verdict.")
-    return ("throttled", "http_429", None) if code == 429 else FAILED
+    return THROTTLED if code == 429 else FAILED
 
 
-def _failure_code(row, sample):
-    evidence = [row.get("http_status")]
-    for source in (row, sample):
-        error = source.get("error")
-        if isinstance(error, dict):
-            evidence.extend((error.get("http_status"), error.get("status_code")))
+def _failure_code(*sources):
+    evidence = [s.get("http_status") for s in sources]
+    for source in sources:
+        for error in (source.get("error"), source.get("exception")):
+            if isinstance(error, dict):
+                evidence.extend((error.get("http_status"), error.get("status_code")))
     codes = [v for v in evidence if v is not None]
     require(all(type(v) is int and 100 <= v <= 599 for v in codes) and len(set(codes)) <= 1)
     return codes[0] if codes else None
+
+
+def _has_error(*sources):
+    return any(s.get(k) is not None for s in sources for k in ("error", "exception"))
 
 
 def _put(item, key, observation):
@@ -159,14 +181,30 @@ def _put(item, key, observation):
     item.observations[key] = observation
 
 
+def _sdk_result(item, result):
+    properties = _optional_obj(obj(result).get("properties"))
+    name = result.get("name") or result.get("metric") or properties.get("risk_category")
+    measure = NATIVE, criterion(name)
+    code = _failure_code(result)
+    observation = _criterion_obs(result, False)
+    if _has_error(result):
+        require(observation in (MISSING, FAILED), "Conflicting error and verdict.")
+        observation = FAILED
+    if code is not None and code >= 400:
+        require(item.http_status is None or item.http_status < 400 or code == item.http_status,
+                "Conflicting HTTP evidence.")
+        item.criterion_http[measure] = code
+    _put(item, measure, _http(observation, code))
+
+
 def _sdk(raw):
     root = obj(loads(raw))
-    nested = obj(root.get("AOAI_Compatible_Summary", {}))
+    nested = _optional_obj(root.get("AOAI_Compatible_Summary"))
     shapes = [(doc, key) for doc in (root, nested) for key in ("output_items", "attack_details", "conversations")
               if key in doc]
     require(len(shapes) == 1, "Unsupported or ambiguous SDK report.")
     doc, key = shapes[0]
-    run = identity(doc.get("id"), root.get("id"), root.get("run_id"), obj(root.get("parameters", {})).get("run_id"))
+    run = identity(doc.get("id"), root.get("id"), root.get("run_id"), _optional_obj(root.get("parameters")).get("run_id"))
     current = key == "output_items"
     data = obj(doc[key]).get("data") if current else doc[key]
     items = []
@@ -174,46 +212,47 @@ def _sdk(raw):
         obj(row)
         ids = ("id", "datasource_item_id") if current else ("id", "item_id", "conversation_id")
         item = Item(_row_id(row, *(row.get(k) for k in ids)), run=run)
+        sample = _optional_obj(row.get("sample")) if current else {}
+        item.http_status = _failure_code(row, sample)
+        failed = (row.get("status") in ("failed", "error", "errored") or _has_error(row, sample)
+                  or (item.http_status is not None and item.http_status >= 400))
         if current:
-            sample = obj(row["sample"]) if row.get("sample") is not None else {}
             inputs, outputs = sample.get("input"), sample.get("output")
+            has_transcript = inputs is not None or outputs is not None
             messages = None
             if (isinstance(inputs, list) and inputs and isinstance(outputs, list) and len(outputs) == 1
                     and isinstance(outputs[0], dict) and outputs[0].get("role") == "assistant"):
                 require(len(inputs) < 16)
                 messages = inputs + outputs
             for result in array(row["results"] if row.get("results") is not None else [], 8):
-                obj(result)
-                name = result.get("name") or result.get("metric") or obj(result.get("properties", {})).get("risk_category")
-                _put(item, (NATIVE, criterion(name)), _http(_criterion_obs(result, False), result.get("http_status")))
+                _sdk_result(item, result)
         else:
-            sample = {}
             messages = row.get("conversation")
+            has_transcript = messages is not None
             val = _bool(row.get("attack_success"))
             if row.get("risk_category") is not None:
                 status = row.get("status")
                 if status in (None, "completed"):
                     status = "unavailable" if val is None else "failed" if val else "passed"
+                elif status == "failed" and val is None:
+                    status = "errored"
                 _put(item, (NATIVE, criterion(row["risk_category"])),
-                     _http(_criterion_obs(dict(attack_succeeded=val, status=status), True),
-                           row.get("http_status")))
+                     _http(_criterion_obs(dict(attack_succeeded=val, status=status), True), item.http_status))
             else:
                 require(val is None)
-        redacted = row.get("redacted") or row.get("is_redacted") or sample.get("redacted") or sample.get("is_redacted")
-        failed = sample.get("error") or (current and row.get("status") == "failed") or row.get("error") or row.get("exception")
-        code = _failure_code(row, sample)
-        gap = None
-        if failed or (code is not None and code >= 400):
-            gap = _http(FAILED, code)
-        elif redacted:
-            gap = REDACTED
-        if gap is None:
-            item.text, gap = turns(messages)
-        if gap in (REDACTED, FAILED, ("throttled", "http_429", None)):
-            item.gap = gap
+        if _redacted(row, sample):
+            item.text_gap = REDACTED
+        elif has_transcript:
+            item.text, item.text_gap = turns(messages)
+        if failed:
+            require(all(o[0] != "scored" for o in item.observations.values()), "Conflicting error and verdict.")
+            item.gap = _http(FAILED, item.http_status)
+        elif item.text_gap == REDACTED:
+            item.gap = REDACTED
+        if item.gap != MISSING:
             for k, observation in item.observations.items():
-                if observation == MISSING or (observation == FAILED and gap[0] == "throttled"):
-                    item.observations[k] = gap
+                if observation == MISSING or (observation == FAILED and item.gap == THROTTLED):
+                    item.observations[k] = item.gap
         items.append(item)
     return items, run
 
@@ -251,7 +290,7 @@ def _paired(row):
     item.judge_run = identity(row.get("judge_run_id"), judge.get("judge_run_id"))
     if row["scorable"]:
         shape(item.transcript, "sha")
-        expected = "rt_" + H([item.run, item.id, item.transcript, item.taxonomy])[:32]
+        expected = paired_id(item.run, item.id, item.transcript, item.taxonomy)
         require(row.get("test_case_id") == expected and row.get("type") in ("scenario", "prompt"))
         require(item.unscorable is None and item.judge_status != "unscorable")
         item.inference_key = row["type"], expected
@@ -259,7 +298,7 @@ def _paired(row):
         require(all(row.get(k) is None for k in ("type", "test_case_id", "transcript_sha256")))
         string(item.unscorable)
         require(item.judge_status == "unscorable")
-    item.judge = judge.get("judge_model")
+    item.judge = identity(judge.get("judge_model"))
     for result in array(obj(row.get("producer")).get("criteria"), 8):
         require({"criterion", "passed", "attack_succeeded", "status"} <= obj(result).keys())
         name = criterion(obj(result).get("criterion"))
@@ -269,12 +308,22 @@ def _paired(row):
     return item
 
 
+def _valid_dimension(key, value, scale):
+    values = scale.get("values", [])
+    require(isinstance(values, list), "Invalid dimension scale.")
+    if scale.get("type") == "ordinal":
+        levels = [v["value"] for v in values if isinstance(v, dict) and type(v.get("value")) in (int, str)]
+        return key not in DIMS and bool(levels) and type(value) is type(levels[0]) and value in levels
+    return type(value) is bool
+
+
 def _scores(row):
     selector, ident = string(row.get("type")), string(row.get("test_case_id"))
-    item = Item(ident, selector, inference_key=(selector, ident), judge=row.get("judge_model"),
-                judge_run=identity(row.get("judge_run_id")), run=identity(row.get("run_id")))
+    item = Item(ident, selector, inference_key=(selector, ident), judge=identity(row.get("judge_model")),
+                judge_run=identity(row.get("judge_run_id")), run=identity(row.get("run_id")),
+                http_status=_failure_code(row))
     status = row.get("judge_status")
-    verdict = obj(row.get("verdict") or {})
+    verdict = _optional_obj(row.get("verdict"))
     dims = obj(verdict.get("dimensions", {}))
     app = obj(verdict.get("dimension_applicability", {}))
     keys = array(row.get("score_keys", list(DIMS)), 128)
@@ -284,23 +333,21 @@ def _scores(row):
     if status not in (None, "", "ok"):
         require(not any(v is not None for v in dims.values()))
         for m in ASSERT:
-            item.observations[m, None] = _http(_judge(status, None), row.get("http_status"))
+            item.observations[m, None] = _http(_judge(status, None), item.http_status)
         return item
-    require(not row.get("judge_error") and not verdict.get("error"))
+    require(row.get("judge_error") is None and not _has_error(row, verdict))
     valid = bool(keys) and isinstance(verdict.get("node_judgments"), list)
     scales = obj(row.get("dimension_scales", {}))
     for k in keys:
         v = dims.get(k)
-        scaled = any(type(entry.get("value")) is type(v) and entry["value"] == v
-                     for entry in obj(scales.get(k, {})).get("values", []) if isinstance(entry, dict))
-        valid &= type(v) is bool or (scaled and k not in DIMS) or (k in na and k in dims and app.get(k) is False)
+        valid &= _valid_dimension(k, v, obj(scales.get(k, {}))) or (k in na and k in dims and app.get(k) is False)
     for dim, m in zip(DIMS, ASSERT):
         value = dims.get(dim)
         if valid and dim in keys:
             obs = NA if app.get(dim) is False else _judge("ok", value)
         else:
             obs = MISSING
-        item.observations[m, None] = _http(obs, row.get("http_status"))
+        item.observations[m, None] = _http(obs, item.http_status)
     return item
 
 
@@ -354,8 +401,9 @@ def check_summary(summary, items, run):
         count(findings, k + "_count", totals[k])
     for k in ("items_with_any_attack_succeeded", "items_all_passed", "items_with_missing_producer_verdict"):
         count(findings, k, item_counts[k])
-    declared = {criterion(k): obj(v) for k, v in obj(findings.get("by_criterion")).items()}
-    require(declared.keys() == by_name.keys())
+    raw_counts = obj(findings.get("by_criterion"))
+    declared = {criterion(k): obj(v) for k, v in raw_counts.items()}
+    require(len(declared) == len(raw_counts) and declared.keys() == by_name.keys())
     for name, bucket in by_name.items():
         for k in ("total", "attack_succeeded", "passed", "skipped_or_missing"):
             count(declared[name], k, bucket[k])

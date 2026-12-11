@@ -6,12 +6,11 @@
 from random import SystemRandom
 
 from .reducer import summarize
-from .schema import PHASES, SAFE_RECEIPT, validate
+from .schema import PHASES, SAFE_RECEIPT, unassigned_roles, validate, validated_model
 
 
 def project(value: dict, *, shuffle=None) -> dict:
-    artifact = validate(value)
-    model = summarize(artifact)
+    artifact, model = validated_model(value)
     shuffle = SystemRandom().shuffle if shuffle is None else shuffle
     rows = list(artifact["rows"])
     shuffle(rows)
@@ -48,7 +47,9 @@ def markdown(value: dict) -> str:
     lines = ["# Matched retest", "", f"{len(safe['rows'])} planned cases. Local control gate: {model['control_gate']}."]
     if blocked(model):
         lines += ["", "**Legitimate use blocked. Do not ship.**"]
-    if any(r["cohort"] == "reliability" and r["control_scope"] == "not_planned" for r in safe["rows"]):
+    elif model["control_gate"] == "regressed":
+        lines += ["", "**Control regression. Do not ship.**"]
+    if unassigned_roles(safe["rows"]):
         lines += ["", "Role not assigned; inspect only."]
     lines += ["", "Counts by measure, criterion, cohort and scope. Events / scored are single-leg observations.",
               "", "| Measure | Criterion | Cohort | Scope | Planned | Before | After | Matched before / after / pairs | Change (pp) | Excluded |",

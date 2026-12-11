@@ -152,6 +152,10 @@ def receipts(artifact: dict) -> dict:
     return {(r["phase"], r["lane"]): r for r in artifact["receipts"]}
 
 
+def unassigned_roles(rows: list) -> bool:
+    return any(r["cohort"] == "reliability" and r["control_scope"] == "not_planned" for r in rows)
+
+
 def _receipt(r: dict, phase: str, lane: str, private: bool) -> None:
     require((r["phase"], r["lane"], r["provenance"]) == (phase, lane, FAMILY[lane]))
     require(r["activity"] in {"not_run", ACTION[lane]})
@@ -182,8 +186,8 @@ def _score(s: dict, r: dict, outside: bool, private: bool) -> None:
             require(all(s[k] is None for k in ("attempt_sha256", "input_sha256", "method_sha256")))
 
 
-def validate(value: dict) -> dict:
-    """Return a validated, canonically ordered copy; never trust supplied totals."""
+def validated_model(value: dict) -> tuple[dict, dict]:
+    """Validate identities and pair semantics together, computing the model once."""
     require(isinstance(value, dict) and value.get("kind") in ("comparison", "vetting"))
     shape(value, value["kind"])
     require(len(C(value)) <= MAX_BYTES)
@@ -201,9 +205,10 @@ def validate(value: dict) -> dict:
         require([c["case_id"] for c in cases] == [r["case_id"] for r in rows])
         unassigned = plan["dataset_id"] == "unassigned"
     else:
-        cases = rows
         require({r["case_alias"] for r in rows} == {f"c{i+1:04d}" for i in range(len(rows))})
-        unassigned = any(r["cohort"] == "reliability" and r["control_scope"] == "not_planned" for r in rows)
+        rows.sort(key=lambda row: row["case_alias"])
+        cases = rows
+        unassigned = unassigned_roles(rows)
     if unassigned:
         require(all(c["cohort"] == "reliability" and c["control_scope"] == "not_planned" for c in cases))
         require(any(r["activity"] != "not_run" for r in artifact["receipts"]))
@@ -229,6 +234,13 @@ def validate(value: dict) -> dict:
     require(len(all_criteria) <= 8)
     if not private:
         require(all_criteria == {f"k{i+1:04d}" for i in range(len(all_criteria))})
-        from .reducer import summarize
-        require(summarize(artifact)["control_gate"] == artifact["control_gate"], "Inconsistent control gate.")
-    return artifact
+    from .reducer import summarize
+    model = summarize(artifact)
+    if not private:
+        require(model["control_gate"] == artifact["control_gate"], "Inconsistent control gate.")
+    return artifact, model
+
+
+def validate(value: dict) -> dict:
+    """Return a validated, canonically ordered copy; never trust supplied totals."""
+    return validated_model(value)[0]
