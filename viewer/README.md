@@ -26,3 +26,4 @@ npm run check
 - Requires Node.js 18+.
 - The viewer does not provide authentication; use your own proxy if needed.
 - For artifacts, read-model expectations, and troubleshooting, see `docs/guides/local-viewer.md`.
+- Direct route `/paired` provides a 100% client-side in-memory viewer for `airt.matched_retest.v1` (`comparison` and `vetting`) artifacts, with built-in synthetic examples and redacted vetting export.
