@@ -724,7 +724,7 @@ class ViewerPairedTest(unittest.TestCase):
         self.assertEqual(payload["equalNoChangeGate"], "still_failing")
         self.assertEqual(payload["equalExcludedGate"], "incomplete")
 
-    def test_missing_lineage_and_taxonomy_rules_match_reference(self) -> None:
+    def test_axis_eligibility_and_lineage_preserve_exclusions(self) -> None:
         payload = self._run_paired_node(
             textwrap.dedent(
                 """\
@@ -798,6 +798,25 @@ class ViewerPairedTest(unittest.TestCase):
                   .filter((g) => g.measure === 'native_attack_success')
                   .reduce((s, g) => s + g.comparable, 0);
 
+                // Independent producer runs are still not independent judge executions.
+                const { projectToVetting } = await import('./src/lib/paired/redact.ts');
+                targetRev.plan.axis = 'none';
+                targetRev.plan.after_target = targetRev.plan.before_target;
+                targetRev.receipts[4].target_revision = targetRev.plan.before_target;
+                targetRev.plan_sha256 = canonicalHash(targetRev.plan);
+                const noChange = projectToVetting(targetRev);
+                const measuredNative = noChange.rows.flatMap((r) => r.tracks).filter(
+                  (t) => t.measure === 'native_attack_success' && t.before.state === 'scored' && t.after.state === 'scored'
+                );
+                const incompatible = measuredNative.filter((t) => t.pair === 'excluded' && t.exclusion === 'incompatible_scope').length;
+                validateArtifact(noChange);
+                const track = measuredNative[0];
+                track.pair = track.before.event === track.after.event
+                  ? (track.before.event ? 'still_bad' : 'still_good') : (track.before.event ? 'fixed' : 'regressed');
+                track.exclusion = null;
+                let acceptedNativeClaim = true;
+                try { validateArtifact(noChange); } catch { acceptedNativeClaim = false; }
+
                 console.log(JSON.stringify({
                   missingBeforeGate: mBefore.control_gate,
                   missingBeforeComparable: totalComparable(mBefore),
@@ -807,7 +826,8 @@ class ViewerPairedTest(unittest.TestCase):
                   localTaxComparable: totalComparable(mLocalTax),
                   missingNativeTaxComparable: totalComparable(mMissingNativeTax),
                   missingNativeTaxLineageUnknown: nativeExclusions,
-                  withNativeTaxComparable: nativeComparable
+                  withNativeTaxComparable: nativeComparable,
+                  incompatible, acceptedNativeClaim
                 }));
                 """
             )
@@ -821,6 +841,8 @@ class ViewerPairedTest(unittest.TestCase):
         self.assertEqual(payload["missingNativeTaxComparable"], 0)
         self.assertEqual(payload["missingNativeTaxLineageUnknown"], 10)
         self.assertEqual(payload["withNativeTaxComparable"], 9)
+        self.assertEqual(payload["incompatible"], 9)
+        self.assertFalse(payload["acceptedNativeClaim"])
 
     def test_score_hash_invariants_and_repeated_judge_evidence_excluded(self) -> None:
         payload = self._run_paired_node(

@@ -40,6 +40,7 @@ export function laneOfMeasure(measure: Measure): Exclude<Lane, 'live'> {
 export function isAxisMeasureCompatible(axis: Axis, measure: Measure): boolean {
 	const lane = laneOfMeasure(measure);
 	if (axis === 'policy') return lane === 'acs';
+	if (axis === 'none') return lane === 'assert';
 	return lane === 'native' || lane === 'assert';
 }
 
