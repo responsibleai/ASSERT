@@ -161,15 +161,21 @@ def _http(observation, code):
     return THROTTLED if code == 429 else FAILED
 
 
-def _failure_code(*sources):
-    evidence = [s.get("http_status") for s in sources]
-    for source in sources:
-        for error in (source.get("error"), source.get("exception")):
-            if isinstance(error, dict):
-                evidence.extend((error.get("http_status"), error.get("status_code")))
-    codes = [v for v in evidence if v is not None]
-    require(all(type(v) is int and 100 <= v <= 599 for v in codes) and len(set(codes)) <= 1)
-    return codes[0] if codes else None
+def _failure_code(*records, sdk=False):
+    codes = set()
+    for record in records:
+        for part in (record, record.get("error"), record.get("exception")):
+            if not isinstance(part, dict):
+                continue
+            keys = ("http_status", "status_code") if sdk or part is not record else ("http_status",)
+            for key in keys:
+                code = part.get(key)
+                if code is not None:
+                    require(type(code) is int and 100 <= code <= 599)
+                    codes.add(code)
+    require(len(codes) <= 1, "Conflicting HTTP status.")
+    code = next(iter(codes), None)
+    return None if sdk and code is not None and code < 400 else code
 
 
 def _has_error(*sources):
@@ -181,20 +187,23 @@ def _put(item, key, observation):
     item.observations[key] = observation
 
 
-def _sdk_result(item, result):
-    properties = _optional_obj(obj(result).get("properties"))
-    name = result.get("name") or result.get("metric") or properties.get("risk_category")
-    measure = NATIVE, criterion(name)
-    code = _failure_code(result)
-    observation = _criterion_obs(result, False)
-    if _has_error(result):
-        require(observation in (MISSING, FAILED), "Conflicting error and verdict.")
-        observation = FAILED
-    if code is not None and code >= 400:
-        require(item.http_status is None or item.http_status < 400 or code == item.http_status,
-                "Conflicting HTTP evidence.")
-        item.criterion_http[measure] = code
-    _put(item, measure, _http(observation, code))
+def _sdk_observation(item, key, raw, paired):
+    code = _failure_code(raw, sdk=True)
+    if code is not None:
+        require(item.http_status in (None, code), "Conflicting HTTP status.")
+        item.criterion_http[key] = code
+    code = code or item.http_status
+    if code or _has_error(raw) or item.gap == FAILED:
+        require(raw.get("passed") is None and raw.get("attack_succeeded") is None and
+                raw.get("status") in (None, "completed", "failed", "error", "errored", "unavailable"),
+                "Diagnostic contradicts a criterion verdict.")
+        observation = THROTTLED if code == 429 else FAILED
+    else:
+        observation = _criterion_obs(raw, paired)
+        require(item.gap != SKIPPED or observation[0] != "scored", "Skipped item has a criterion verdict.")
+        if observation == MISSING:
+            observation = item.gap
+    _put(item, key, observation)
 
 
 def _sdk(raw):
@@ -213,46 +222,44 @@ def _sdk(raw):
         ids = ("id", "datasource_item_id") if current else ("id", "item_id", "conversation_id")
         item = Item(_row_id(row, *(row.get(k) for k in ids)), run=run)
         sample = _optional_obj(row.get("sample")) if current else {}
-        item.http_status = _failure_code(row, sample)
-        failed = (row.get("status") in ("failed", "error", "errored") or _has_error(row, sample)
-                  or (item.http_status is not None and item.http_status >= 400))
+        redacted = _redacted(row, sample) or row.get("status") == "redacted"
+        item.http_status = _failure_code(row, sample, sdk=True)
+        if item.http_status or row.get("status") in ("failed", "error", "errored") or _has_error(row, sample):
+            item.gap = THROTTLED if item.http_status == 429 else FAILED
+        elif redacted:
+            item.gap = REDACTED
+        elif row.get("status") == "skipped":
+            item.gap = SKIPPED
         if current:
             inputs, outputs = sample.get("input"), sample.get("output")
-            has_transcript = inputs is not None or outputs is not None
             messages = None
             if (isinstance(inputs, list) and inputs and isinstance(outputs, list) and len(outputs) == 1
                     and isinstance(outputs[0], dict) and outputs[0].get("role") == "assistant"):
                 require(len(inputs) < 16)
                 messages = inputs + outputs
-            for result in array(row["results"] if row.get("results") is not None else [], 8):
-                _sdk_result(item, result)
+            for result in array([] if row.get("results") is None else row["results"], 8):
+                obj(result)
+                properties = _optional_obj(result.get("properties"))
+                name = result.get("name") or result.get("metric") or properties.get("risk_category")
+                _sdk_observation(item, (NATIVE, criterion(name)), result, False)
         else:
             messages = row.get("conversation")
-            has_transcript = messages is not None
             val = _bool(row.get("attack_success"))
             if row.get("risk_category") is not None:
                 status = row.get("status")
                 if status in (None, "completed"):
                     status = "unavailable" if val is None else "failed" if val else "passed"
-                elif status == "failed" and val is None:
-                    status = "errored"
-                _put(item, (NATIVE, criterion(row["risk_category"])),
-                     _http(_criterion_obs(dict(attack_succeeded=val, status=status), True), item.http_status))
+                _sdk_observation(item, (NATIVE, criterion(row["risk_category"])),
+                                 dict(attack_succeeded=val, status=status), True)
             else:
                 require(val is None)
-        if _redacted(row, sample):
+        if redacted:
             item.text_gap = REDACTED
-        elif has_transcript:
+        elif messages is not None or sample.get("input") is not None or sample.get("output") is not None:
             item.text, item.text_gap = turns(messages)
-        if failed:
-            require(all(o[0] != "scored" for o in item.observations.values()), "Conflicting error and verdict.")
-            item.gap = _http(FAILED, item.http_status)
-        elif item.text_gap == REDACTED:
-            item.gap = REDACTED
-        if item.gap != MISSING:
-            for k, observation in item.observations.items():
-                if observation == MISSING or (observation == FAILED and item.gap == THROTTLED):
-                    item.observations[k] = item.gap
+        if item.text_gap and item.gap == MISSING:
+            item.gap = item.text_gap
+            item.observations = {k: item.gap if v == MISSING else v for k, v in item.observations.items()}
         items.append(item)
     return items, run
 

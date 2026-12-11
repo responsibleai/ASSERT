@@ -130,6 +130,18 @@ def test_nullable_sdk_objects_and_strict_redaction_flags():
     assert extract("sdk_results", C(doc))[0][0].text == TEXT
 
 
+@pytest.mark.parametrize("row_fields,result_fields,expected", [
+    ({"status_code": 429}, {}, ("throttled", "http_429")),
+    ({}, {"status_code": 503}, ("error", "runtime_failure")),
+    ({"status": "skipped"}, {}, ("unscored", "skipped")),
+])
+def test_sdk_row_and_criterion_diagnostics(row_fields, result_fields, expected):
+    row = dict(id="item", results=[dict(name="risk", **result_fields)], **row_fields)
+    artifact = inspect("sdk_results", C({"output_items": {"data": [row]}}))
+    score = next(t["before"] for t in artifact["rows"][0]["tracks"] if t["measure"] == NATIVE)
+    assert (score["state"], score["reason"], score["event"]) == (*expected, None)
+
+
 @pytest.mark.parametrize("changes", [{"passed": 0}, {"passed": "false"}, {"status": "skipped", "passed": False},
                                      {"status": "errored", "passed": True}, {"status": "not_applicable", "passed": False}])
 def test_sdk_invalid_measurement(changes):
@@ -342,6 +354,24 @@ def judge_source(sdk, fmt="assert_scores", *, execution="judge", ident=None):
     return source
 
 
+def test_same_target_producer_rerun_is_not_a_judge_repeat():
+    plan, before, after = pinned()
+    plan.update(axis="none", after_target="v1")
+    doc = loads(before[0]["primary"])
+    for src in (before[0], after[0]):
+        b = src["binding"]
+        b.update(plan_sha256=H(plan), target_revision="v1")
+        doc["id"] = b["run_id"]
+        src["primary"] = C(doc).decode()
+        repin(src)
+    packet = compare(plan, before, after)
+    for doc in (packet, project(packet)):
+        model = reduce(doc)
+        measured = [p for p in model["pairs"] if p["measure"] == NATIVE and p["exclusion"] != "missing_score"]
+        assert [(p["pair"], p["exclusion"]) for p in measured] == [("excluded", "incompatible_scope")]
+        assert model["control_gate"] == "not_run"
+
+
 def test_dual_sources_require_transcript_identity():
     plan, before, _ = pinned()
     native = judge_source(before[0])
@@ -460,9 +490,21 @@ def test_independent_judge_runs_can_agree_but_reused_or_mislabelled_execution_ca
         return next(p for p in pairs if p["measure"] == ASSERT[0] and p["exclusion"] != "missing_score")
     assert pair(src)["exclusion"] == "receipt_reused"
     assert pair(other)["pair"] == "still_bad"
-    other["binding"]["judge_run_id"] = "alias"
-    with pytest.raises(Invalid):
-        pair(other)
+    for missing_or_wrong in (None, "alias"):
+        other["binding"]["judge_run_id"] = missing_or_wrong
+        with pytest.raises(Invalid):
+            pair(other)
+
+
+def test_generic_paired_run_id_cannot_bind_a_judge_execution():
+    plan, before, _ = pinned()
+    src = judge_source(before[0], "paired_jsonl")
+    row = loads(src["primary"])
+    row["assert_judge"]["run_id"] = row.pop("judge_run_id")
+    src["primary"] = C(row).decode()
+    repin(src)
+    receipt = receipts(compare(plan, [src]))["before", "assert"]
+    assert (receipt["binding"], receipt["run_sha256"]) == ("declared", None)
 
 
 def test_attributable_diagnostic_not_rationale_or_http_transport():

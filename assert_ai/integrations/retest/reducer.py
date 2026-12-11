@@ -22,7 +22,8 @@ def _exclusion(axis, c, t, b, a, plan):
         return "missing_score"
     if any(r["binding"] != "bound" or r["input_class"] == "unattributed_import" for r in (b, a)):
         return "unbound_evidence"
-    eligible = (axis == "policy") == local
+    eligible = (axis == "policy" and local or axis == "none" and b["lane"] == "assert" or
+                axis == "target_revision" and not local)
     if plan is not None:
         if (not c["stimulus_sha256"] or any(not plan[p + "_target"] for p in PHASES)
                 or any(not r[k] for r in (b, a) for k in ("target_revision", "run_sha256"))
