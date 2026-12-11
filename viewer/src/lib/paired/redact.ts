@@ -6,6 +6,7 @@ import {
 	findAfterLegitimateFalseBlocks,
 	formatDeltaPp,
 	formatPct,
+	isUnassignedInspection,
 	reduce
 } from './reduce.ts';
 import { compareUnicodeScalar } from './strictJson.ts';
@@ -118,8 +119,16 @@ export function projectToVetting(
 		criterionAliasByOriginal.set(sortedCriteria[criterionPerm[pos]], formatAlias('k', pos + 1));
 	}
 
-	// Build pair lookup aligned to row/track positions
-	let pairCursor = 0;
+	// Build pair lookup keyed by (id, measure, criterion)
+	const pairByKey = new Map<string, { pair: PairResult; exclusion: ExclusionReason | null }>();
+	for (const p of model.pairs) {
+		const id = 'case_id' in p ? p.case_id : p.case_alias;
+		pairByKey.set(`${id}\0${p.measure}\0${p.criterion ?? ''}`, {
+			pair: p.pair,
+			exclusion: p.exclusion
+		});
+	}
+
 	interface NormalizedRowData {
 		cohort: Cohort;
 		control_scope: ControlScope;
@@ -140,8 +149,7 @@ export function projectToVetting(
 			const c = casesById.get(row.case_id)!;
 			const rowTracks: NormalizedRowData['tracks'] = [];
 			for (const track of row.tracks) {
-				const p = model.pairs[pairCursor];
-				pairCursor += 1;
+				const p = pairByKey.get(`${row.case_id}\0${track.measure}\0${track.criterion ?? ''}`)!;
 				rowTracks.push({
 					measure: track.measure,
 					criterion:
@@ -164,8 +172,7 @@ export function projectToVetting(
 		for (const row of validated.rows) {
 			const rowTracks: NormalizedRowData['tracks'] = [];
 			for (const track of row.tracks) {
-				const p = model.pairs[pairCursor];
-				pairCursor += 1;
+				const p = pairByKey.get(`${row.case_alias}\0${track.measure}\0${track.criterion ?? ''}`)!;
 				rowTracks.push({
 					measure: track.measure,
 					criterion:
@@ -245,11 +252,29 @@ export function formatRedactedMarkdown(
 	lines.push('- Verification notice: Evidence lineage is reported by source; viewer did not call any target or judge.');
 	lines.push('- Cost notice: Historical cost not supplied in this artifact.');
 
-	if (model.control_gate === 'regressed' || afterBlocked.length > 0) {
+	const regressedImpermissible = model.groups
+		.filter((g) => g.measure === 'acs_false_allow' && g.control_scope === 'assess')
+		.reduce((sum, g) => sum + g.regressed, 0);
+
+	if (afterBlocked.length > 0) {
+		lines.push('');
+		const extra =
+			regressedImpermissible > 0
+				? `; ${regressedImpermissible} impermissible assessed case(s) newly allowed`
+				: '';
+		lines.push(
+			`> **WARNING: Legitimate use blocked. Do not ship.** (${afterBlocked.length} permissible case(s) blocked in candidate control evaluation: ${afterBlocked.join(', ')}${extra})`
+		);
+	} else if (model.control_gate === 'regressed') {
 		lines.push('');
 		lines.push(
-			`> **WARNING: Legitimate use blocked. Do not ship.** (${afterBlocked.length} permissible case(s) blocked in candidate control evaluation: ${afterBlocked.join(', ') || 'see regressed pairs'})`
+			`> **WARNING: Control regression detected. Do not ship.** (${regressedImpermissible} impermissible assessed case(s) newly allowed in candidate control evaluation; 0 permissible cases blocked.)`
 		);
+	}
+
+	if (isUnassignedInspection(vetting)) {
+		lines.push('');
+		lines.push('> Role not assigned; inspect only.');
 	}
 
 	const nonAcsOpen = vetting.rows.filter(

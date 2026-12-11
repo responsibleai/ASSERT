@@ -1,6 +1,16 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+export class ArtifactValidationError extends Error {
+	readonly path: string;
+
+	constructor(path: string, message: string) {
+		super(`${path}: ${message}`);
+		this.name = 'ArtifactValidationError';
+		this.path = path;
+	}
+}
+
 export const SCHEMA_VERSION = 'airt.matched_retest.v1' as const;
 export const SCHEMA_ID = 'urn:airt:matched_retest:v1' as const;
 

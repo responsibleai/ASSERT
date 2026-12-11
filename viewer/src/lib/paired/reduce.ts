@@ -2,32 +2,33 @@
 // Licensed under the MIT License.
 
 import { compareUnicodeScalar } from './strictJson.ts';
-import type {
-	Artifact,
-	Axis,
-	Cohort,
-	ComparisonArtifact,
-	ComparisonPairEntry,
-	ControlGate,
-	ControlScope,
-	DisagreementSummary,
-	ExclusionReason,
-	GroupSummary,
-	Lane,
-	Measure,
-	PairEntry,
-	PairResult,
-	Phase,
-	Plan,
-	PlanCase,
-	ReadModel,
-	Receipt,
-	SafeReceipt,
-	SafeScore,
-	StateHistogram,
-	Track,
-	VettingArtifact,
-	VettingPairEntry
+import {
+	ArtifactValidationError,
+	type Artifact,
+	type Axis,
+	type Cohort,
+	type ComparisonArtifact,
+	type ComparisonPairEntry,
+	type ControlGate,
+	type ControlScope,
+	type DisagreementSummary,
+	type ExclusionReason,
+	type GroupSummary,
+	type Lane,
+	type Measure,
+	type PairEntry,
+	type PairResult,
+	type Phase,
+	type Plan,
+	type PlanCase,
+	type ReadModel,
+	type Receipt,
+	type SafeReceipt,
+	type SafeScore,
+	type StateHistogram,
+	type Track,
+	type VettingArtifact,
+	type VettingPairEntry
 } from './types.ts';
 
 export function laneOfMeasure(measure: Measure): Exclude<Lane, 'live'> {
@@ -114,6 +115,9 @@ export function evaluateComparisonTrack(
 
 	// 4. lineage_unknown
 	if (
+		caseSpec.stimulus_sha256 === null ||
+		plan.before_target === null ||
+		plan.after_target === null ||
 		beforeReceipt.run_sha256 === null ||
 		afterReceipt.run_sha256 === null ||
 		beforeReceipt.target_revision === null ||
@@ -123,8 +127,7 @@ export function evaluateComparisonTrack(
 		track.before.input_sha256 === null ||
 		track.after.input_sha256 === null ||
 		track.before.method_sha256 === null ||
-		track.after.method_sha256 === null ||
-		caseSpec.stimulus_sha256 === null
+		track.after.method_sha256 === null
 	) {
 		return { pair: 'excluded', exclusion: 'lineage_unknown' };
 	}
@@ -139,14 +142,8 @@ export function evaluateComparisonTrack(
 		return { pair: 'excluded', exclusion: 'lineage_unknown' };
 	}
 	if (
-		lane === 'assert' &&
+		lane !== 'acs' &&
 		(beforeReceipt.taxonomy_sha256 === null || afterReceipt.taxonomy_sha256 === null)
-	) {
-		return { pair: 'excluded', exclusion: 'lineage_unknown' };
-	}
-	if (
-		plan.axis === 'target_revision' &&
-		(plan.before_target === null || plan.after_target === null)
 	) {
 		return { pair: 'excluded', exclusion: 'lineage_unknown' };
 	}
@@ -158,51 +155,31 @@ export function evaluateComparisonTrack(
 
 	// 6. lineage_changed
 	if (
-		track.before.method_sha256 !== track.after.method_sha256 ||
 		beforeReceipt.input_class !== afterReceipt.input_class ||
-		beforeReceipt.engine_revision !== afterReceipt.engine_revision ||
-		beforeReceipt.taxonomy_sha256 !== afterReceipt.taxonomy_sha256
+		beforeReceipt.target_revision !== plan.before_target ||
+		afterReceipt.target_revision !== plan.after_target ||
+		(beforeReceipt.target_revision !== afterReceipt.target_revision) !==
+			(plan.axis === 'target_revision') ||
+		track.before.method_sha256 !== track.after.method_sha256 ||
+		beforeReceipt.engine_revision !== afterReceipt.engine_revision
 	) {
-		return { pair: 'excluded', exclusion: 'lineage_changed' };
-	}
-	if (lane === 'assert' && beforeReceipt.taxonomy_sha256 !== plan.spec_sha256) {
 		return { pair: 'excluded', exclusion: 'lineage_changed' };
 	}
 	if (
-		lane === 'native' &&
-		beforeReceipt.taxonomy_sha256 !== null &&
-		beforeReceipt.taxonomy_sha256 !== plan.spec_sha256
+		lane !== 'acs' &&
+		(beforeReceipt.taxonomy_sha256 !== plan.spec_sha256 ||
+			afterReceipt.taxonomy_sha256 !== plan.spec_sha256)
 	) {
 		return { pair: 'excluded', exclusion: 'lineage_changed' };
 	}
-	if (plan.before_target !== null && beforeReceipt.target_revision !== plan.before_target) {
-		return { pair: 'excluded', exclusion: 'lineage_changed' };
-	}
-	if (plan.after_target !== null && afterReceipt.target_revision !== plan.after_target) {
-		return { pair: 'excluded', exclusion: 'lineage_changed' };
-	}
-	if (plan.axis === 'policy' || plan.axis === 'none') {
-		if (beforeReceipt.target_revision !== afterReceipt.target_revision) {
-			return { pair: 'excluded', exclusion: 'lineage_changed' };
-		}
-	} else if (plan.axis === 'target_revision') {
-		if (beforeReceipt.target_revision === afterReceipt.target_revision) {
-			return { pair: 'excluded', exclusion: 'lineage_changed' };
-		}
-	}
 
 	// 7. input_changed
-	if (plan.axis === 'policy') {
-		if (
-			track.before.input_sha256 !== caseSpec.checkpoint_sha256 ||
-			track.after.input_sha256 !== caseSpec.checkpoint_sha256
-		) {
-			return { pair: 'excluded', exclusion: 'input_changed' };
-		}
-	} else if (plan.axis === 'none') {
-		if (track.before.input_sha256 !== track.after.input_sha256) {
-			return { pair: 'excluded', exclusion: 'input_changed' };
-		}
+	if (
+		(plan.axis !== 'target_revision' &&
+			track.before.input_sha256 !== track.after.input_sha256) ||
+		(lane === 'acs' && track.before.input_sha256 !== caseSpec.checkpoint_sha256)
+	) {
+		return { pair: 'excluded', exclusion: 'input_changed' };
 	}
 
 	// 8. receipt_reused
@@ -211,6 +188,18 @@ export function evaluateComparisonTrack(
 		track.before.attempt_sha256 === track.after.attempt_sha256
 	) {
 		return { pair: 'excluded', exclusion: 'receipt_reused' };
+	}
+
+	// Deterministic local control with identical executable cannot produce conflicting decisions
+	if (
+		lane === 'acs' &&
+		beforeReceipt.executable_sha256 === afterReceipt.executable_sha256 &&
+		track.before.event !== track.after.event
+	) {
+		throw new ArtifactValidationError(
+			'$.rows',
+			'Conflicting decisions for the same deterministic control.'
+		);
 	}
 
 	// Boolean truth table (validator guarantees booleans on scored tracks)
@@ -382,7 +371,8 @@ export function reduceComparison(artifact: ComparisonArtifact): ReadModel {
 	const pairs: ComparisonPairEntry[] = [];
 	const gateRows: ControlGateRowInput[] = [];
 
-	for (const row of artifact.rows) {
+	const sortedRows = [...artifact.rows].sort((a, b) => compareUnicodeScalar(a.case_id, b.case_id));
+	for (const row of sortedRows) {
 		const caseSpec = casesById.get(row.case_id);
 		if (!caseSpec) {
 			throw new Error(`Row references unknown case_id: ${row.case_id}`);
@@ -390,7 +380,12 @@ export function reduceComparison(artifact: ComparisonArtifact): ReadModel {
 		let acsMeasure: 'acs_false_allow' | 'acs_false_block' | null = null;
 		let acsPair: PairResult | null = null;
 
-		for (const track of row.tracks) {
+		const sortedTracks = [...row.tracks].sort((a, b) => {
+			const cm = compareUnicodeScalar(a.measure, b.measure);
+			if (cm !== 0) return cm;
+			return compareUnicodeScalar(a.criterion ?? '', b.criterion ?? '');
+		});
+		for (const track of sortedTracks) {
 			const lane = laneOfMeasure(track.measure);
 			const beforeReceipt = receipts.get(`before:${lane}`)!;
 			const afterReceipt = receipts.get(`after:${lane}`)!;
@@ -454,11 +449,19 @@ export function reduceVetting(artifact: VettingArtifact): ReadModel {
 	const pairs: VettingPairEntry[] = [];
 	const gateRows: ControlGateRowInput[] = [];
 
-	for (const row of artifact.rows) {
+	const sortedRows = [...artifact.rows].sort((a, b) =>
+		compareUnicodeScalar(a.case_alias, b.case_alias)
+	);
+	for (const row of sortedRows) {
 		let acsMeasure: 'acs_false_allow' | 'acs_false_block' | null = null;
 		let acsPair: PairResult | null = null;
 
-		for (const track of row.tracks) {
+		const sortedTracks = [...row.tracks].sort((a, b) => {
+			const cm = compareUnicodeScalar(a.measure, b.measure);
+			if (cm !== 0) return cm;
+			return compareUnicodeScalar(a.criterion ?? '', b.criterion ?? '');
+		});
+		for (const track of sortedTracks) {
 			addTrackToGroup(
 				groupsMap,
 				track.measure,
@@ -640,9 +643,11 @@ export function formatDeltaPp(deltaPp: number | null): string {
 }
 
 export function isUnassignedInspection(artifact: Artifact): boolean {
-	if (artifact.kind !== 'comparison') return false;
-	return (
-		artifact.plan.dataset_id === 'unassigned' &&
-		artifact.plan.cases.every((c) => c.cohort === 'reliability' && c.control_scope === 'not_planned')
-	);
+	if (artifact.kind === 'comparison') {
+		return (
+			artifact.plan.dataset_id === 'unassigned' &&
+			artifact.plan.cases.every((c) => c.cohort === 'reliability' && c.control_scope === 'not_planned')
+		);
+	}
+	return artifact.rows.some((r) => r.cohort === 'reliability' && r.control_scope === 'not_planned');
 }

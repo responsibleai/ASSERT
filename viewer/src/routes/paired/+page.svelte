@@ -10,6 +10,7 @@
 	import ReceiptLedger from '$lib/paired/components/ReceiptLedger.svelte';
 	import ScoreboardGrid from '$lib/paired/components/ScoreboardGrid.svelte';
 	import { formatAxisLabel } from '$lib/paired/labels.js';
+	import { createImportGenerationGuard } from '$lib/paired/loader.js';
 	import {
 		formatRedactedMarkdown,
 		MARKDOWN_EXPORT_FILENAME,
@@ -18,12 +19,10 @@
 	} from '$lib/paired/redact.js';
 	import { reduce } from '$lib/paired/reduce.js';
 	import { getSampleById, SYNTHETIC_SAMPLES, type SampleId } from '$lib/paired/sample.js';
-	import { MAX_ARTIFACT_BYTES, StrictJsonError } from '$lib/paired/strictJson.js';
+	import { MAX_ARTIFACT_BYTES } from '$lib/paired/strictJson.js';
 	import type { Artifact } from '$lib/paired/types.js';
-	import {
-		ArtifactValidationError,
-		parseAndValidateArtifactBytes
-	} from '$lib/paired/validate.js';
+
+	const importGuard = createImportGenerationGuard();
 
 	let artifact = $state<Artifact | null>(null);
 	let sourceBannerLabel = $state<string | null>(null);
@@ -43,6 +42,9 @@
 	let model = $derived(artifact ? reduce(artifact) : null);
 
 	function openSyntheticSample(id: SampleId) {
+		importGuard.invalidate();
+		isReadingFile = false;
+		if (fileInputEl) fileInputEl.value = '';
 		errorMessage = null;
 		const loaded = getSampleById(id);
 		const descriptor = SYNTHETIC_SAMPLES.find((s) => s.id === id);
@@ -56,6 +58,9 @@
 	}
 
 	function clearArtifact() {
+		importGuard.invalidate();
+		isReadingFile = false;
+		if (fileInputEl) fileInputEl.value = '';
 		artifact = null;
 		activeSampleId = null;
 		sourceBannerLabel = null;
@@ -69,49 +74,39 @@
 		errorMessage = null;
 
 		// Check byte size strictly BEFORE reading any bytes into memory
-		if (file.size === 0) {
-			errorMessage = 'Selected file is empty (0 bytes).';
-			statusMessage = errorMessage;
-			return;
-		}
-		if (file.size > MAX_ARTIFACT_BYTES) {
-			errorMessage = `File rejected before reading: size ${file.size.toLocaleString()} bytes exceeds the ${MAX_ARTIFACT_BYTES.toLocaleString()}-byte (256 KiB) limit.`;
-			statusMessage = errorMessage;
+		if (file.size === 0 || file.size > MAX_ARTIFACT_BYTES) {
+			const outcome = await importGuard.loadFile(file);
+			if (outcome.status === 'error') {
+				isReadingFile = false;
+				errorMessage = outcome.message;
+				statusMessage = outcome.message;
+			}
 			return;
 		}
 
 		isReadingFile = true;
-		try {
-			const buffer = await file.arrayBuffer();
-			const bytes = new Uint8Array(buffer);
-			if (bytes.byteLength > MAX_ARTIFACT_BYTES) {
-				throw new StrictJsonError(
-					'SIZE_EXCEEDED',
-					`Input exceeds maximum allowed size of ${MAX_ARTIFACT_BYTES} bytes.`
-				);
-			}
-			const validated = parseAndValidateArtifactBytes(bytes);
-			artifact = validated;
+		const outcome = await importGuard.loadFile(file);
+		if (outcome.status === 'stale') {
+			return;
+		}
+		isReadingFile = false;
+		if (outcome.status === 'loaded') {
+			artifact = outcome.artifact;
 			activeSampleId = null;
-			sourceBannerLabel = `Local file (in memory only, ${bytes.byteLength.toLocaleString()} bytes)`;
+			sourceBannerLabel = `Local file (in memory only, ${outcome.byteLength.toLocaleString()} bytes)`;
 			selectedRow = null;
-			statusMessage = `Validated ${validated.kind} artifact in memory (${validated.rows.length} cases).`;
-		} catch (err) {
-			if (err instanceof StrictJsonError || err instanceof ArtifactValidationError) {
-				errorMessage = `Validation failed: ${err.message}`;
-			} else {
-				errorMessage = 'Validation failed: file could not be read as a valid matched-retest JSON artifact.';
-			}
-			statusMessage = errorMessage;
-		} finally {
-			isReadingFile = false;
-			if (fileInputEl) fileInputEl.value = '';
+			statusMessage = `Validated ${outcome.artifact.kind} artifact in memory (${outcome.artifact.rows.length} cases).`;
+		} else {
+			errorMessage = outcome.message;
+			statusMessage = outcome.message;
 		}
 	}
 
 	function onFileInputChange(event: Event) {
 		const input = event.currentTarget as HTMLInputElement;
-		void handleSelectedFile(input.files?.[0]);
+		const file = input.files?.[0];
+		input.value = '';
+		void handleSelectedFile(file);
 	}
 
 	function onDrop(event: DragEvent) {

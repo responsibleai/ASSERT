@@ -4,12 +4,15 @@
 import {
 	booleanTruthTable,
 	computeControlGate,
+	evaluateComparisonTrack,
 	isAxisMeasureCompatible,
 	laneOfMeasure,
 	type ControlGateRowInput
 } from './reduce.ts';
 import {
+	MAX_ARTIFACT_BYTES,
 	canonicalHash,
+	canonicalJson,
 	compareUnicodeScalar,
 	parseStrictJson,
 	parseStrictJsonBytes,
@@ -18,6 +21,7 @@ import {
 import {
 	ACTIVITIES,
 	AXES,
+	ArtifactValidationError,
 	BINDINGS,
 	CANONICAL_RECEIPT_SLOTS,
 	COHORTS,
@@ -63,18 +67,14 @@ import {
 	type VettingArtifact
 } from './types.ts';
 
-export class ArtifactValidationError extends Error {
-	readonly path: string;
+export { ArtifactValidationError };
 
-	constructor(path: string, message: string) {
-		super(`${path}: ${message}`);
-		this.name = 'ArtifactValidationError';
-		this.path = path;
-	}
-}
+const textEncoder = new TextEncoder();
+const EMPTY_OBJECT_SHA256 = canonicalHash({});
 
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
 const SHA_RE = /^[0-9a-f]{64}$/;
+const UNASSIGNED_CASE_KEY_RE = /^u:[0-9a-f]{64}$/;
 const CASE_ALIAS_RE = /^c[0-9]{4}$/;
 const CRITERION_ALIAS_RE = /^k[0-9]{4}$/;
 
@@ -297,9 +297,89 @@ function validateReceiptSemantics(
 		if (receipt.binding === 'none') {
 			fail(`${path}.binding`, 'Active receipt cannot have binding "none".');
 		}
-		if (receipt.input_class === 'unattributed_import' && receipt.binding === 'bound') {
-			fail(`${path}.binding`, 'unattributed_import cannot claim binding "bound".');
+		if (receipt.input_class === 'unattributed_import' && receipt.binding !== 'unverified') {
+			fail(`${path}.binding`, 'unattributed_import must use binding "unverified".');
 		}
+	}
+}
+
+function assertCohortScope(
+	cohort: Cohort,
+	control_scope: ControlScope,
+	unassigned: boolean,
+	path: string
+): void {
+	if (cohort === 'reliability') {
+		const expected: ControlScope = unassigned ? 'not_planned' : 'reliability';
+		if (control_scope !== expected) {
+			fail(path, 'control_scope is incompatible with case cohort and assignment mode.');
+		}
+		return;
+	}
+	if (!VALID_SCOPES_BY_COHORT[cohort].has(control_scope)) {
+		fail(path, 'control_scope is incompatible with case cohort.');
+	}
+}
+
+function validateUnassignedInspection(
+	unassigned: boolean,
+	axis: Axis,
+	receipts: readonly SafeReceipt[],
+	items: readonly { cohort: Cohort; control_scope: ControlScope }[]
+): void {
+	if (!unassigned) return;
+	for (let i = 0; i < items.length; i += 1) {
+		if (items[i].cohort !== 'reliability' || items[i].control_scope !== 'not_planned') {
+			fail(
+				'$.rows',
+				'Unassigned inspection requires every case to have cohort "reliability" and control_scope "not_planned".'
+			);
+		}
+	}
+	if (axis !== 'none') {
+		fail('$.axis', 'Unassigned inspection requires axis "none".');
+	}
+	let activeCount = 0;
+	for (let i = 0; i < receipts.length; i += 1) {
+		const r = receipts[i];
+		if (r.activity === 'not_run') continue;
+		activeCount += 1;
+		if (
+			r.phase !== 'before' ||
+			(r.lane !== 'native' && r.lane !== 'assert') ||
+			r.binding !== 'unverified' ||
+			r.input_class === 'owner_recorded'
+		) {
+			fail(
+				`$.receipts[${i}]`,
+				'Unassigned inspection permits only unverified non-owner before native/assert imports.'
+			);
+		}
+	}
+	if (activeCount === 0) {
+		fail('$.receipts', 'Unassigned inspection requires at least one active before import.');
+	}
+}
+
+function assertContiguousAliases(
+	aliases: ReadonlySet<string>,
+	prefix: 'c' | 'k',
+	path: string
+): void {
+	for (let i = 1; i <= aliases.size; i += 1) {
+		const expected = `${prefix}${String(i).padStart(4, '0')}`;
+		if (!aliases.has(expected)) {
+			fail(
+				path,
+				`Vetting ${prefix === 'c' ? 'case' : 'criterion'} aliases must form the exact contiguous set ${prefix}0001..${prefix}${String(aliases.size).padStart(4, '0')}.`
+			);
+		}
+	}
+}
+
+function assertCanonicalByteBudget(artifact: Artifact): void {
+	if (textEncoder.encode(canonicalJson(artifact)).byteLength > MAX_ARTIFACT_BYTES) {
+		fail('$', `Artifact exceeds maximum allowed size of ${MAX_ARTIFACT_BYTES} bytes.`);
 	}
 }
 
@@ -328,59 +408,67 @@ function validateScoreAgainstReceiptAndScope(
 	control_scope: ControlScope,
 	receipt: SafeReceipt,
 	path: string,
-	fullScore: Score | null
+	fullScore: Score | null,
+	fullReceipt: Receipt | null
 ): void {
 	const lane = laneOfMeasure(measure);
+	const outside = lane === 'acs' && control_scope !== 'assess';
+
 	if (fullScore && fullScore.receipt !== `${phase}:${lane}`) {
 		fail(`${path}.receipt`, `Score receipt must equal "${phase}:${lane}".`);
 	}
 
-	if (lane === 'acs' && control_scope !== 'assess') {
+	if (outside) {
 		if (score.state !== 'not_applicable' || score.reason !== 'out_of_scope') {
 			fail(
 				path,
 				'ACS track on non-assess control_scope must have state "not_applicable" and reason "out_of_scope".'
 			);
 		}
-	} else if (lane === 'acs' && control_scope === 'assess') {
-		if (score.state === 'not_applicable' && score.reason === 'out_of_scope') {
-			fail(path, 'ACS track on assess control_scope cannot be out_of_scope.');
+	} else {
+		if (score.reason === 'out_of_scope') {
+			fail(path, 'Only non-assess ACS tracks may use reason "out_of_scope".');
+		}
+		if (receipt.activity === 'not_run') {
+			if (score.state !== 'unavailable' || score.reason !== 'not_run') {
+				fail(
+					path,
+					'When the phase/lane receipt is not_run, applicable scores must be unavailable/not_run.'
+				);
+			}
+		} else if (score.reason === 'not_run') {
+			fail(path, 'Active phase/lane receipt cannot emit unavailable/not_run.');
 		}
 	}
 
-	if (receipt.activity === 'not_run') {
-		const allowedOutOfScope = lane === 'acs' && control_scope !== 'assess';
+	if (fullScore && fullReceipt) {
 		if (
-			!(
-				(allowedOutOfScope && score.state === 'not_applicable' && score.reason === 'out_of_scope') ||
-				(score.state === 'unavailable' && score.reason === 'not_run')
-			)
+			fullScore.attempt_sha256 !== null &&
+			(fullReceipt.run_sha256 === null || fullScore.input_sha256 === null)
 		) {
 			fail(
-				path,
-				'When the phase/lane receipt is not_run, applicable scores must be unavailable/not_run.'
+				`${path}.attempt_sha256`,
+				'Score with attempt_sha256 requires both receipt run_sha256 and score input_sha256.'
 			);
 		}
 		if (
-			fullScore &&
+			(outside || receipt.activity === 'not_run') &&
 			(fullScore.attempt_sha256 !== null ||
 				fullScore.input_sha256 !== null ||
 				fullScore.method_sha256 !== null)
 		) {
-			fail(path, 'not_run phase/lane score must have null attempt/input/method hashes.');
+			fail(path, 'Out-of-scope or not_run score must have null attempt/input/method hashes.');
 		}
-	} else if (score.state === 'unavailable' && score.reason === 'not_run') {
-		fail(path, 'Active phase/lane receipt cannot emit unavailable/not_run.');
 	}
 }
 
-function validateTrackOrderingAndMembership(
-	tracks: readonly { measure: Measure; criterion: string | null }[],
+function validateAndSortTracks<T extends { measure: Measure; criterion: string | null }>(
+	tracks: readonly T[],
 	cohort: Cohort,
 	expectedNativeCriteria: readonly string[] | null,
 	allArtifactCriteria: Set<string>,
 	path: string
-): void {
+): T[] {
 	const seenTrackKeys = new Set<string>();
 	const seenNativeCriteria: string[] = [];
 	let hasPolicyViolation = false;
@@ -412,15 +500,6 @@ function validateTrackOrderingAndMembership(
 			fail(tPath, 'Duplicate (measure, criterion) track within row.');
 		}
 		seenTrackKeys.add(key);
-
-		if (i > 0) {
-			const prev = tracks[i - 1];
-			const cmpMeasure = compareUnicodeScalar(prev.measure, t.measure);
-			const cmpCriterion = compareUnicodeScalar(prev.criterion ?? '', t.criterion ?? '');
-			if (cmpMeasure > 0 || (cmpMeasure === 0 && cmpCriterion >= 0)) {
-				fail(tPath, 'Row tracks must be sorted strictly ascending by (measure, criterion).');
-			}
-		}
 	}
 
 	if (!hasPolicyViolation || !hasOverrefusal) {
@@ -453,6 +532,12 @@ function validateTrackOrderingAndMembership(
 			fail(path, 'Row native_attack_success criteria must exactly match plan case native_criteria.');
 		}
 	}
+
+	return [...tracks].sort((a, b) => {
+		const cm = compareUnicodeScalar(a.measure, b.measure);
+		if (cm !== 0) return cm;
+		return compareUnicodeScalar(a.criterion ?? '', b.criterion ?? '');
+	});
 }
 
 function validateComparison(root: Record<string, unknown>): ComparisonArtifact {
@@ -487,6 +572,23 @@ function validateComparison(root: Record<string, unknown>): ComparisonArtifact {
 	const before_target = assertNullableId(planObj.before_target, '$.plan.before_target');
 	const after_target = assertNullableId(planObj.after_target, '$.plan.after_target');
 
+	const unassigned = dataset_id === 'unassigned';
+	if (unassigned) {
+		assertSha(dataset_revision, '$.plan.dataset_revision');
+		if (
+			axis !== 'none' ||
+			target_id !== 'unknown' ||
+			spec_sha256 !== EMPTY_OBJECT_SHA256 ||
+			before_target !== null ||
+			after_target !== null
+		) {
+			fail(
+				'$.plan',
+				'Unassigned inspection plan must use axis "none", target_id "unknown", empty-object spec_sha256, and null targets.'
+			);
+		}
+	}
+
 	if (!Array.isArray(planObj.cases) || planObj.cases.length < 1 || planObj.cases.length > 16) {
 		fail('$.plan.cases', 'Plan must contain between 1 and 16 cases.');
 	}
@@ -495,6 +597,7 @@ function validateComparison(root: Record<string, unknown>): ComparisonArtifact {
 	const seenCaseKeys = new Set<string>();
 	const seenCaseIds = new Set<string>();
 	const distinctPlanCriteria = new Set<string>();
+	const ruleCohortMap = new Map<string, Cohort>();
 
 	for (let i = 0; i < planObj.cases.length; i += 1) {
 		const cPath = `$.plan.cases[${i}]`;
@@ -530,9 +633,8 @@ function validateComparison(root: Record<string, unknown>): ComparisonArtifact {
 			`${cPath}.checkpoint_sha256`
 		);
 
-		if (!VALID_SCOPES_BY_COHORT[cohort].has(control_scope)) {
-			fail(`${cPath}.control_scope`, 'control_scope is incompatible with case cohort.');
-		}
+		assertCohortScope(cohort, control_scope, unassigned, `${cPath}.control_scope`);
+
 		if (cohort !== 'reliability' && stimulus_sha256 === null) {
 			fail(
 				`${cPath}.stimulus_sha256`,
@@ -546,21 +648,43 @@ function validateComparison(root: Record<string, unknown>): ComparisonArtifact {
 			);
 		}
 
+		if (unassigned) {
+			if (
+				cohort !== 'reliability' ||
+				rule_id !== 'unknown' ||
+				case_key.length !== 66 ||
+				!UNASSIGNED_CASE_KEY_RE.test(case_key) ||
+				stimulus_sha256 !== null ||
+				checkpoint_sha256 !== null
+			) {
+				fail(
+					cPath,
+					'Unassigned inspection case must use cohort "reliability", rule_id "unknown", u:<sha256> case_key, and null hashes.'
+				);
+			}
+		} else if (cohort !== 'reliability') {
+			const existingCohort = ruleCohortMap.get(rule_id);
+			if (existingCohort !== undefined && existingCohort !== cohort) {
+				fail(`${cPath}.rule_id`, 'rule_id cannot span conflicting non-reliability cohorts.');
+			}
+			ruleCohortMap.set(rule_id, cohort);
+		}
+
 		if (!Array.isArray(cObj.native_criteria) || cObj.native_criteria.length > 8) {
 			fail(`${cPath}.native_criteria`, 'native_criteria must be an array of 0 to 8 IDs.');
 		}
 		const native_criteria: string[] = [];
+		const seenCaseCriteria = new Set<string>();
 		for (let j = 0; j < cObj.native_criteria.length; j += 1) {
 			const crit = assertId(cObj.native_criteria[j], `${cPath}.native_criteria[${j}]`);
-			if (j > 0 && compareUnicodeScalar(native_criteria[j - 1], crit) >= 0) {
-				fail(
-					`${cPath}.native_criteria[${j}]`,
-					'native_criteria must be unique and sorted strictly ascending.'
-				);
+			if (seenCaseCriteria.has(crit)) {
+				fail(`${cPath}.native_criteria[${j}]`, 'Duplicate criterion in native_criteria.');
 			}
+			seenCaseCriteria.add(crit);
 			native_criteria.push(crit);
 			distinctPlanCriteria.add(crit);
 		}
+		native_criteria.sort(compareUnicodeScalar);
 
 		if (seenCaseKeys.has(case_key)) {
 			fail(`${cPath}.case_key`, 'Duplicate case_key in plan.');
@@ -571,10 +695,6 @@ function validateComparison(root: Record<string, unknown>): ComparisonArtifact {
 			fail(`${cPath}.case_id`, 'Duplicate case_id in plan.');
 		}
 		seenCaseIds.add(case_id);
-
-		if (i > 0 && compareUnicodeScalar(cases[i - 1].case_id, case_id) >= 0) {
-			fail(`${cPath}.case_id`, 'plan.cases must be sorted strictly ascending by case_id.');
-		}
 
 		const expectedCaseId = canonicalHash([
 			'airt.case.v1',
@@ -604,6 +724,8 @@ function validateComparison(root: Record<string, unknown>): ComparisonArtifact {
 	if (distinctPlanCriteria.size > 8) {
 		fail('$.plan.cases', 'Plan exceeds maximum of 8 distinct native criteria overall.');
 	}
+
+	cases.sort((a, b) => compareUnicodeScalar(a.case_id, b.case_id));
 
 	const plan: Plan = {
 		dataset_id,
@@ -678,12 +800,20 @@ function validateComparison(root: Record<string, unknown>): ComparisonArtifact {
 		receiptByRef.set(receipt.ref, receipt);
 	}
 
+	validateUnassignedInspection(unassigned, axis, receipts, cases);
+
 	// 3. Rows
 	if (!Array.isArray(root.rows) || root.rows.length !== cases.length) {
-		fail('$.rows', 'rows must contain exactly one row per planned case in plan order.');
+		fail('$.rows', 'rows must contain exactly one row per planned case.');
+	}
+
+	const planCaseById = new Map<string, PlanCase>();
+	for (const c of cases) {
+		planCaseById.set(c.case_id, c);
 	}
 
 	const rows: ComparisonRow[] = [];
+	const seenRowCaseIds = new Set<string>();
 	const allRowCriteria = new Set<string>();
 
 	for (let i = 0; i < root.rows.length; i += 1) {
@@ -692,10 +822,14 @@ function validateComparison(root: Record<string, unknown>): ComparisonArtifact {
 		assertExactKeys(rowObj, ['case_id', 'tracks'], rowPath);
 
 		const case_id = assertSha(rowObj.case_id, `${rowPath}.case_id`);
-		const planCase = cases[i];
-		if (case_id !== planCase.case_id) {
-			fail(`${rowPath}.case_id`, 'Row case_id must match plan.cases order exactly.');
+		if (seenRowCaseIds.has(case_id)) {
+			fail(`${rowPath}.case_id`, 'Duplicate case_id in rows.');
 		}
+		const planCase = planCaseById.get(case_id);
+		if (!planCase) {
+			fail(`${rowPath}.case_id`, 'Row case_id does not match any planned case.');
+		}
+		seenRowCaseIds.add(case_id);
 
 		if (
 			!Array.isArray(rowObj.tracks) ||
@@ -705,7 +839,7 @@ function validateComparison(root: Record<string, unknown>): ComparisonArtifact {
 			fail(`${rowPath}.tracks`, 'Row must contain between 2 and 11 tracks.');
 		}
 
-		const tracks: Track[] = [];
+		const rawTracks: Track[] = [];
 		for (let j = 0; j < rowObj.tracks.length; j += 1) {
 			const tPath = `${rowPath}.tracks[${j}]`;
 			const tObj = asPlainObject(rowObj.tracks[j], tPath);
@@ -719,6 +853,8 @@ function validateComparison(root: Record<string, unknown>): ComparisonArtifact {
 			);
 			const criterion = assertNullableId(tObj.criterion, `${tPath}.criterion`);
 			const lane = laneOfMeasure(measure);
+			const beforeReceipt = receiptByRef.get(`before:${lane}`)!;
+			const afterReceipt = receiptByRef.get(`after:${lane}`)!;
 
 			const before = parseFullScore(tObj.before, `${tPath}.before`);
 			const after = parseFullScore(tObj.after, `${tPath}.after`);
@@ -730,25 +866,29 @@ function validateComparison(root: Record<string, unknown>): ComparisonArtifact {
 				'before',
 				measure,
 				planCase.control_scope,
-				receiptByRef.get(`before:${lane}`)!,
+				beforeReceipt,
 				`${tPath}.before`,
-				before
+				before,
+				beforeReceipt
 			);
 			validateScoreAgainstReceiptAndScope(
 				after,
 				'after',
 				measure,
 				planCase.control_scope,
-				receiptByRef.get(`after:${lane}`)!,
+				afterReceipt,
 				`${tPath}.after`,
-				after
+				after,
+				afterReceipt
 			);
 
-			tracks.push({ measure, criterion, before, after });
+			const track: Track = { measure, criterion, before, after };
+			evaluateComparisonTrack(plan, planCase, track, beforeReceipt, afterReceipt);
+			rawTracks.push(track);
 		}
 
-		validateTrackOrderingAndMembership(
-			tracks,
+		const tracks = validateAndSortTracks(
+			rawTracks,
 			planCase.cohort,
 			planCase.native_criteria,
 			allRowCriteria,
@@ -758,7 +898,9 @@ function validateComparison(root: Record<string, unknown>): ComparisonArtifact {
 		rows.push({ case_id, tracks });
 	}
 
-	return {
+	rows.sort((a, b) => compareUnicodeScalar(a.case_id, b.case_id));
+
+	const result: ComparisonArtifact = {
 		schema_version: SCHEMA_VERSION,
 		kind: 'comparison',
 		plan,
@@ -766,6 +908,8 @@ function validateComparison(root: Record<string, unknown>): ComparisonArtifact {
 		receipts,
 		rows
 	};
+	assertCanonicalByteBudget(result);
+	return result;
 }
 
 function parseFullScore(value: unknown, path: string): Score {
@@ -899,6 +1043,13 @@ function validateVettingTrackConsistency(
 		return;
 	}
 
+	if (axis === 'target_revision' && track.exclusion === 'input_changed') {
+		fail(
+			`${path}.exclusion`,
+			'Exclusion reason "input_changed" is impossible on axis "target_revision".'
+		);
+	}
+
 	if (track.pair === 'excluded') {
 		if (
 			track.exclusion !== 'lineage_unknown' &&
@@ -1018,7 +1169,7 @@ function validateVetting(root: Record<string, unknown>): VettingArtifact {
 			fail(`${rowPath}.tracks`, 'Row must contain between 2 and 11 tracks.');
 		}
 
-		const tracks: SafeTrack[] = [];
+		const rawTracks: SafeTrack[] = [];
 		let acsMeasure: 'acs_false_allow' | 'acs_false_block' | null = null;
 		let acsPair: PairResult | null = null;
 
@@ -1061,6 +1212,7 @@ function validateVetting(root: Record<string, unknown>): VettingArtifact {
 				control_scope,
 				beforeReceipt,
 				`${tPath}.before`,
+				null,
 				null
 			);
 			validateScoreAgainstReceiptAndScope(
@@ -1070,6 +1222,7 @@ function validateVetting(root: Record<string, unknown>): VettingArtifact {
 				control_scope,
 				afterReceipt,
 				`${tPath}.after`,
+				null,
 				null
 			);
 
@@ -1087,11 +1240,11 @@ function validateVetting(root: Record<string, unknown>): VettingArtifact {
 				acsMeasure = measure;
 				acsPair = pair;
 			}
-			tracks.push(safeTrack);
+			rawTracks.push(safeTrack);
 		}
 
-		validateTrackOrderingAndMembership(
-			tracks,
+		const tracks = validateAndSortTracks(
+			rawTracks,
 			cohort,
 			null,
 			allArtifactCriteria,
@@ -1108,9 +1261,19 @@ function validateVetting(root: Record<string, unknown>): VettingArtifact {
 		rows.push({ case_alias, cohort, control_scope, tracks });
 	}
 
+	assertContiguousAliases(seenAliases, 'c', '$.rows');
+
 	if (allArtifactCriteria.size > 8) {
 		fail('$.rows', 'Vetting artifact exceeds maximum of 8 distinct native criteria overall.');
 	}
+	assertContiguousAliases(allArtifactCriteria, 'k', '$.rows');
+
+	const unassigned = rows.some(
+		(r) => r.cohort === 'reliability' && r.control_scope === 'not_planned'
+	);
+	validateUnassignedInspection(unassigned, axis, receipts, rows);
+
+	rows.sort((a, b) => compareUnicodeScalar(a.case_alias, b.case_alias));
 
 	const expectedGate = computeControlGate(
 		receiptByRef.get('before:acs')!,
@@ -1124,7 +1287,7 @@ function validateVetting(root: Record<string, unknown>): VettingArtifact {
 		);
 	}
 
-	return {
+	const result: VettingArtifact = {
 		schema_version: SCHEMA_VERSION,
 		kind: 'vetting',
 		axis,
@@ -1132,6 +1295,8 @@ function validateVetting(root: Record<string, unknown>): VettingArtifact {
 		receipts,
 		rows
 	};
+	assertCanonicalByteBudget(result);
+	return result;
 }
 
 export function validateArtifact(value: unknown): Artifact {

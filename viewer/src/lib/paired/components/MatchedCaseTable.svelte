@@ -72,7 +72,14 @@
 
 	let allRows = $derived.by((): DisplayCaseRow[] => {
 		const out: DisplayCaseRow[] = [];
-		let pairCursor = 0;
+		const pairByKey = new Map<string, { pair: PairResult; exclusion: ExclusionReason | null }>();
+		for (const p of model.pairs) {
+			const id = 'case_id' in p ? p.case_id : p.case_alias;
+			pairByKey.set(`${id}\0${p.measure}\0${p.criterion ?? ''}`, {
+				pair: p.pair,
+				exclusion: p.exclusion
+			});
+		}
 
 		if (artifact.kind === 'comparison') {
 			const byId = new Map(artifact.plan.cases.map((c) => [c.case_id, c]));
@@ -80,8 +87,7 @@
 				const row = artifact.rows[i];
 				const planCase = byId.get(row.case_id)!;
 				const displayTracks: DisplayTrack[] = row.tracks.map((t) => {
-					const p = model.pairs[pairCursor];
-					pairCursor += 1;
+					const p = pairByKey.get(`${row.case_id}\0${t.measure}\0${t.criterion ?? ''}`)!;
 					return {
 						measure: t.measure,
 						criterion: t.criterion,
@@ -105,8 +111,7 @@
 			for (let i = 0; i < artifact.rows.length; i += 1) {
 				const row = artifact.rows[i];
 				const displayTracks: DisplayTrack[] = row.tracks.map((t) => {
-					const p = model.pairs[pairCursor];
-					pairCursor += 1;
+					const p = pairByKey.get(`${row.case_alias}\0${t.measure}\0${t.criterion ?? ''}`)!;
 					return {
 						measure: t.measure,
 						criterion: t.criterion,

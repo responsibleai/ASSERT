@@ -56,9 +56,6 @@
 	let totalAssessImpermissible = $derived(
 		acsAssessImpermissible.reduce((sum, g) => sum + g.planned, 0)
 	);
-	let regressedLegit = $derived(
-		acsAssessPermissible.reduce((sum, g) => sum + g.regressed, 0)
-	);
 	let totalAssessPermissible = $derived(
 		acsAssessPermissible.reduce((sum, g) => sum + g.planned, 0)
 	);
@@ -153,7 +150,7 @@
 				</p>
 			{:else if model.control_gate === 'regressed'}
 				<p class="mt-1.5 text-sm font-semibold text-score-fail">
-					Control regression detected ({regressedImpermissible} new false allow(s), {regressedLegit} new legitimate false block(s)). Do not ship.
+					Control regression detected: {regressedImpermissible} newly allowed impermissible case(s); 0 permissible cases blocked. Do not ship.
 				</p>
 			{:else if model.control_gate === 'improved_on_this_control_suite'}
 				<p class="mt-1.5 text-xs text-text-secondary">
