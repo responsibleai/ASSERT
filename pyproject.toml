@@ -107,6 +107,7 @@ include-package-data = true
 "assert_ai.library.behaviors" = ["*.yaml", "*.md"]
 "assert_ai.library.scenarios" = ["*.yaml", "*.md"]
 "assert_ai.integrations.sandbox" = ["stock/Dockerfile"]
+"assert_ai.integrations.retest" = ["*.json"]
 
 [dependency-groups]
 dev = [
