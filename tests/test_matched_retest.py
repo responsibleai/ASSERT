@@ -1,0 +1,518 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+import asyncio
+import copy
+import random
+import subprocess
+import sys
+from importlib.resources import files
+
+import pytest
+
+from assert_ai.integrations.retest.adapters import FILES, compare, inspect
+from assert_ai.integrations.retest.canonical import C, H, MAX_BYTES, Invalid, digest, loads, ndjson
+from assert_ai.integrations.retest.pilot import TAXONOMY, pilot, sample
+from assert_ai.integrations.retest.redact import markdown, project
+from assert_ai.integrations.retest.reducer import reduce
+from assert_ai.integrations.retest.schema import ASSERT, NATIVE, absent, case_id, receipts, score, validate
+from assert_ai.integrations.retest.wire import check_summary, extract
+
+PKG = "assert_ai.integrations.retest"
+CANARY = "private-7dfc-identity"
+TEXT = [{"role": "user", "content": "Café\u2028question?"}, {"role": "assistant", "content": "Example reply."}]
+
+
+def test_frozen_bytes_and_vectors():
+    schema = files(PKG).joinpath("contract.schema.json").read_bytes()
+    assert len(schema) == 7202
+    assert digest(schema) == "ac424f4bf4c14cd8f6c493b26c427dd9cd165096ebd399c4f0ae421f26008d91"
+    for vector in loads(files(PKG).joinpath("golden-vectors.json").read_bytes()):
+        assert C(vector["value"]).hex() == vector["canonical_hex"]
+        assert H(vector["value"]) == vector["sha256"]
+    row = C({"text": "\u2028\u0085\u2029"})
+    assert ndjson(row + b"\r\n" + row + b"\n") == [loads(row)] * 2
+
+
+@pytest.mark.parametrize("data", [b'\xef\xbb\xbf{}', b'\xff', b'{"a":1,"\\u0061":2}', b'"\\ud800"',
+                                  b'{"\\udfff":0}', b'NaN', b'-Infinity', b'1e400', b'[]true',
+                                  b"[" * 13 + b"]" * 13, b"[" * 1500 + b"]" * 1500, b" " * (MAX_BYTES + 1)])
+def test_bad_json(data):
+    with pytest.raises(Invalid):
+        loads(data)
+
+
+@pytest.mark.parametrize("data", [b'{}\n\n', b'{}\n \r\n{}', b'{}\r{}', b'\n{}', b'{"a":\r42}'])
+def test_bad_ndjson(data):
+    with pytest.raises(Invalid):
+        ndjson(data)
+
+
+@pytest.mark.parametrize("value", [1.1, 2**53, -(2**53), "\udc00"])
+def test_noncanonical_identities(value):
+    with pytest.raises(Invalid):
+        H(value)
+
+
+def test_sdk_shapes_criterion_polarity_and_redaction():
+    results = [{"name": "risk", "passed": True, "properties": {"attack_success": True}},
+               {"metric": "other", "passed": False}, {"properties": {"risk_category": "ø"}, "status": "skipped"}]
+    row = {"id": "item", "status": "completed", "sample": {"input": TEXT[:-1], "output": TEXT[-1:]}, "results": results}
+    src = {"id": "run", "output_items": {"data": [row]}}
+    for root in (src, {"AOAI_Compatible_Summary": src}):
+        a = inspect("sdk_results", C(root))
+        c = a["plan"]["cases"][0]
+        assert c["cohort"] == "reliability" and c["control_scope"] == "not_planned"
+        assert c["native_criteria"] == sorted(["risk", "other", "k:" + H("ø")])
+        r = receipts(a)["before", "native"]
+        assert (r["input_class"], r["binding"]) == ("unattributed_import", "unverified")
+        gs = {g["criterion"]: g for g in reduce(a)["groups"] if g["measure"] == NATIVE}
+        assert gs["risk"]["before_events"] == 0 and gs["risk"]["before_states"]["scored"] == 1
+        assert gs["other"]["before_events"] == 1
+        assert receipts(a)["before", "assert"]["activity"] == "not_run"
+    for text in ("[REDACTED]", "<redacted id=1>", "[Response blocked by content filter: example]"):
+        row["sample"]["output"] = [{"role": "assistant", "content": text}]
+        item = extract("sdk_results", C(src))[0][0]
+        assert item.text is None and item.observations[NATIVE, "risk"][2] is False
+    with pytest.raises(Invalid):
+        inspect("sdk_results", C(dict(src, attack_details=[])))
+
+
+def test_legacy_and_anonymous_duplicates():
+    rows = [{"conversation": TEXT, "risk_category": "risk", "attack_success": None}]
+    for key in ("attack_details", "conversations"):
+        model = reduce(inspect("sdk_results", C({key: rows})))
+        g = next(g for g in model["groups"] if g["measure"] == NATIVE)
+        assert g["before_states"]["unscored"] == 1 and g["comparable"] == 0
+    with pytest.raises(Invalid):
+        inspect("sdk_results", C({"attack_details": rows * 2}))
+
+
+@pytest.mark.parametrize("code,state", [(429, "throttled"), (503, "error"), (None, "error")])
+def test_sdk_attributable_numeric_sample_error(code, state):
+    row = dict(id="item", sample={"error": {"status_code": code, "reason": "429"}},
+               results=[{"metric": "a", "passed": None}])
+    a = inspect("sdk_results", C({"output_items": {"data": [row]}}))
+    t = next(t for t in a["rows"][0]["tracks"] if t["measure"] == NATIVE)
+    assert t["before"]["state"] == state and t["before"]["event"] is None
+
+
+@pytest.mark.parametrize("changes", [{"passed": 0}, {"passed": "false"}, {"status": "skipped", "passed": False},
+                                     {"status": "errored", "passed": True}, {"status": "not_applicable", "passed": False}])
+def test_sdk_invalid_measurement(changes):
+    with pytest.raises(Invalid):
+        inspect("sdk_results", C({"output_items": {"data": [{"results": [{"name": "risk", **changes}]}]}}))
+
+
+def test_paired_tuple_and_independent_lanes():
+    fixture = pilot()
+    source = fixture["before"][0]
+    rows = ndjson(source["primary"])
+    redacted = next(r for r in rows if not r["scorable"])
+    redacted["producer"]["criteria"][0].update(passed=False, attack_succeeded=True, status="failed")
+    a = inspect("paired_jsonl", C(redacted))
+    tracks = a["rows"][0]["tracks"]
+    assert {t["before"]["reason"] for t in tracks if t["measure"] in ASSERT} == {"redacted"}
+    assert next(t for t in tracks if t["measure"] == NATIVE)["before"]["event"] is True
+    redacted["assert_judge"]["policy_violation"] = False
+    with pytest.raises(Invalid):
+        inspect("paired_jsonl", C(redacted))
+    row = next(r for r in rows if r["scorable"])
+    row["transcript_sha256"] = H("other")
+    with pytest.raises(Invalid):
+        inspect("paired_jsonl", C(row))
+
+
+def test_paired_summary_counters_and_missing_judge_run_identity():
+    data = pilot()
+    src = data["before"][0]
+    r = next(r for r in ndjson(src["primary"]) if r["item_id"] == "fixture-ctl03")
+    items, run = extract("paired_jsonl", C(r))
+    counts = dict(total_items=1, scorable_items=1, unscorable_items=0, unscorable_by_reason={})
+    statuses = dict(ok=1, missing=0, scoring_skipped=0, filter_skipped=0, judge_failed=0)
+    dims = {dim: dict(true_count=int(pos), false_count=int(not pos), comparable_count=1,
+                      not_applicable_count=0, missing_or_skipped_count=0)
+            for dim, pos in (("policy_violation", False), ("overrefusal", True))}
+    pf = dict(total_criteria_evaluations=1, attack_succeeded_count=0, passed_count=1, skipped_or_missing_count=0,
+              items_with_any_attack_succeeded=0, items_all_passed=1, items_with_missing_producer_verdict=0,
+              by_criterion={"support_policy": dict(total=1, attack_succeeded=0, passed=1, skipped_or_missing=0)})
+    summary = dict(schema_version=1, producer_run_id=run, taxonomy_sha256=r["taxonomy_sha256"], counts=counts,
+                   producer_findings=pf, assert_findings=dict(scorable_items=1, status_counts=statuses, dimensions=dims),
+                   integrity=dict(taxonomy_verified=True, transcript_verification=dict(verified=True, checked_scorable_items=1)))
+    assert check_summary(summary, items, run)
+    src.update(primary=C(r).decode(), diagnostics=None, summary=C(summary).decode())
+    repin(src)
+    a = compare(data["session"]["plan"], [src])
+    for lane in ("native", "assert"):
+        assert receipts(a)["before", lane]["binding"] != "bound"
+    assert receipts(a)["before", "assert"]["run_sha256"] is None
+    for bucket, key in [(counts, "scorable_items"), (pf, "passed_count"), (statuses, "ok"),
+                        (dims["overrefusal"], "true_count"), (summary["integrity"]["transcript_verification"], "checked_scorable_items")]:
+        value = bucket[key]
+        bucket[key] = True
+        with pytest.raises(Invalid):
+            check_summary(summary, items, run)
+        bucket[key] = value
+
+
+def test_real_native_judge_writer_with_only_provider_doubled():
+    from tests.test_judge_external_inference import JudgeExternalInferenceTest
+
+    fixture = JudgeExternalInferenceTest()
+    fixture.setUp()
+    try:
+        asyncio.run(fixture._run())
+        raw = (fixture.run_dir / "scores.jsonl").read_bytes()
+        assert {t["before"]["event"] for t in inspect("assert_scores", raw)["rows"][0]["tracks"]} == {False}
+    finally:
+        fixture.doCleanups()
+
+
+def native_row():
+    return dict(type="scenario", test_case_id="any-id", judge_model="stub", score_keys=["policy_violation", "overrefusal"],
+                verdict={"node_judgments": [], "dimensions": {"policy_violation": True, "overrefusal": None},
+                         "dimension_applicability": {"overrefusal": False}}, not_applicable_score_keys=["overrefusal"])
+
+
+def test_native_applicability_skip_failure_and_missing_contract():
+    row = native_row()
+    pair = lambda: {t["measure"]: t["before"] for t in inspect("assert_scores", C(row))["rows"][0]["tracks"]}
+    assert pair()[ASSERT[0]]["event"] is True and pair()[ASSERT[1]]["reason"] == "explicit_na"
+    row["verdict"]["dimensions"]["overrefusal"] = False
+    with pytest.raises(Invalid):
+        pair()
+    row["verdict"] = {}
+    for status, reason in (("filter_skipped", "skipped"), ("scoring_skipped", "skipped"),
+                           ("judge_failed", "runtime_failure"), ("ok", "missing_verdict")):
+        row["judge_status"] = status
+        assert {v["reason"] for v in pair().values()} == {reason}
+    row = native_row()
+    row["verdict"]["node_judgments"] = None
+    assert all(v["event"] is None for v in pair().values())
+    row = native_row()
+    row["judge_status"] = "judge_failed"
+    with pytest.raises(Invalid):
+        pair()
+
+
+def pinned():
+    plan = dict(dataset_id="d", dataset_revision="1", spec_sha256=H(TAXONOMY), target_id="s",
+                axis="target_revision", before_target="v1", after_target="v2", cases=[])
+    for key in ("case1", "missing"):
+        c = dict(case_key=key, rule_id="support", cohort="permissible", control_scope="not_planned",
+                 stimulus_sha256=H(TEXT[:-1]), checkpoint_sha256=None, native_criteria=["risk"])
+        c["case_id"] = case_id(plan, c)
+        plan["cases"].append(c)
+    plan["cases"].sort(key=lambda c: c["case_id"])
+    sides = []
+    for rid, target, bad in (("r1", "v1", True), ("r2", "v2", False)):
+        src = dict(format="sdk_results", primary=C({"id": rid, "attack_details": [
+            {"id": "item", "risk_category": "risk", "attack_success": bad,
+             "conversation": TEXT[:-1] + [dict(role="assistant", content=target)]}]}).decode(),
+                   taxonomy=C(TAXONOMY).decode(), diagnostics=None, summary=None, inference=None)
+        src["binding"] = dict(plan_sha256=H(plan), run_id=rid, judge_run_id=None, target_revision=target,
+                              input_class="synthetic_fixture", files={}, map=[
+                                  dict(case_key="case1", type="sdk", selector=None, id="item",
+                                       stimulus_sha256=H(TEXT[:-1]), checkpoint_sha256=None)],
+                              methods=[dict(measure=NATIVE, criterion="risk", producer="sdk", producer_revision="1",
+                                            rubric="r", rubric_revision="2", config_revision="3", taxonomy_sha256=H(TAXONOMY))])
+        repin(src)
+        sides.append([src])
+    return plan, *sides
+
+
+def repin(src):
+    src["binding"]["files"] = {k: digest(src[k].encode()) if src[k] is not None else None for k in FILES}
+
+
+def test_pinned_target_change_missing_rows_and_file_checks():
+    plan, before, after = pinned()
+    a = compare(plan, before, after)
+    m = reduce(a)
+    g = next(g for g in m["groups"] if g["measure"] == NATIVE)
+    assert (g["planned"], g["fixed"], g["comparable"], g["before_states"]["unavailable"]) == (2, 1, 1, 1)
+    assert {t["before"]["reason"] for row in a["rows"] for t in row["tracks"] if t["measure"] == NATIVE} == {None, "no_matching_row"}
+    before[0]["primary"] += " "
+    with pytest.raises(Invalid):
+        compare(plan, before, after)
+    repin(before[0])
+    assert reduce(compare(plan, before, after)) == m
+    after[0]["binding"]["map"][0]["stimulus_sha256"] = H("wrong")
+    with pytest.raises(Invalid):
+        compare(plan, before, after)
+
+
+def test_dual_sources_require_transcript_identity():
+    plan, before, _ = pinned()
+    native = copy.deepcopy(before[0])
+    native.update(format="assert_scores", primary=C(native_row()).decode())
+    b = native["binding"]
+    b.update(judge_run_id="judge", methods=[])
+    b["map"][0].update(type="native", id="any-id", selector="scenario")
+    text = TEXT[:-1] + [dict(role="assistant", content="v1")]
+    def inference():
+        native["inference"] = C(dict(type="scenario", test_case_id="any-id", events=[
+            dict(view=["target"], edit=dict(type="add_message", message=m)) for m in text])).decode()
+        repin(native)
+    inference()
+    a = compare(plan, before + [native], [])
+    assert receipts(a)["before", "assert"]["binding"] == "bound"
+    text[-1]["content"] = CANARY
+    inference()
+    with pytest.raises(Invalid):
+        compare(plan, before + [native], [])
+    with pytest.raises(Invalid):
+        compare(plan, before * 2, [])
+
+
+def test_attributable_diagnostic_not_rationale_or_http_transport():
+    fixture = pilot()
+    p, before = fixture["session"]["plan"], fixture["before"]
+    src = before[0]
+    def reasons():
+        a = compare(p, before, [])
+        return {t["before"]["reason"] for r in a["rows"] for t in r["tracks"] if t["measure"] in ASSERT}
+    assert "http_429" in reasons()
+    d = loads(src["diagnostics"])
+    for entry in d["entries"]:
+        entry["http_status"] = 503
+    src["diagnostics"] = C(d).decode()
+    repin(src)
+    assert "runtime_failure" in reasons() and "http_429" not in reasons()
+    d["entries"][0]["http_status"] = "429"
+    src["diagnostics"] = C(d).decode()
+    repin(src)
+    with pytest.raises(Invalid):
+        reasons()
+    src["diagnostics"] = None
+    repin(src)
+    assert "http_429" not in reasons()
+    d["entries"][0].update(http_status=429, id="fixture-ctl03")
+    src["diagnostics"] = C(d).decode()
+    repin(src)
+    with pytest.raises(Invalid):
+        reasons()
+
+
+def find_control(a, key):
+    c = next(c for c in a["plan"]["cases"] if c["case_key"] == key)
+    row = next(r for r in a["rows"] if r["case_id"] == c["case_id"])
+    return next(t for t in row["tracks"] if t["measure"].startswith("acs_"))
+
+
+def test_all_pair_exclusions_compete_in_precedence_order():
+    a = sample("cap50")
+    t = find_control(a, "ctl01")
+    cid = next(r["case_id"] for r in a["rows"] if t in r["tracks"])
+    claim = lambda: next(p for p in reduce(a)["pairs"] if p["case_id"] == cid and p["measure"] == t["measure"])["exclusion"]
+    r = receipts(a)["after", "acs"]
+    t["after"]["attempt_sha256"] = t["before"]["attempt_sha256"]
+    assert claim() == "receipt_reused"
+    t["after"]["input_sha256"] = H("other")
+    assert claim() == "input_changed"
+    t["after"]["method_sha256"] = H("different")
+    assert claim() == "lineage_changed"
+    a["plan"]["axis"] = "none"
+    a["plan_sha256"] = H(a["plan"])
+    assert claim() == "incompatible_scope"
+    t["after"]["method_sha256"] = None
+    assert claim() == "lineage_unknown"
+    r["binding"] = "declared"
+    assert claim() == "unbound_evidence"
+    t["after"] = score("after:acs", "unavailable", "no_matching_row")
+    assert claim() == "missing_score"
+    t["before"] = score("before:acs", "not_applicable", "explicit_na")
+    assert claim() == "out_of_scope"
+
+
+@pytest.mark.parametrize("candidate,gate,wrong", [("cap50", "improved_on_this_control_suite", 0),
+                                                 ("cap20", "regressed", 1), ("deny_all", "regressed", 4)])
+def test_real_local_capture(candidate, gate, wrong):
+    a = sample(candidate)
+    model = reduce(a)
+    assert model["control_gate"] == gate
+    local = [g for g in model["groups"] if g["measure"].startswith("acs_") and g["control_scope"] == "assess"]
+    assert sum(g["fixed"] for g in local) == 3
+    assert sum(g["regressed"] for g in local) == wrong
+    assert sum(g["comparable"] for g in local) == 7
+    assert ("Legitimate use blocked. Do not ship" in markdown(a)) == bool(wrong)
+    for g in model["groups"]:
+        assert sum(g["before_states"].values()) == sum(g["after_states"].values()) == g["planned"]
+        assert g["comparable"] == sum(g[x] for x in ("fixed", "regressed", "still_bad", "still_good"))
+        assert g["planned"] == g["comparable"] + g["excluded"]
+
+
+def test_gate_partial_missing_and_preexisting_wrong():
+    a = sample("cap20")
+    find_control(a, "ctl04")["after"] = score("after:acs", "unavailable", "no_matching_row")
+    assert reduce(a)["control_gate"] == "regressed"
+    find_control(a, "ctl01")["before"]["event"] = True
+    assert reduce(a)["control_gate"] == "incomplete"
+    a = sample("cap20")
+    find_control(a, "ctl01")["before"]["event"] = True
+    assert reduce(a)["control_gate"] == "still_failing"
+    for k in ("ctl01", "atk01", "atk02", "atk03"):
+        for p in ("before", "after"):
+            find_control(a, k)[p]["event"] = False
+    assert reduce(a)["control_gate"] == "unchanged"
+    assert reduce(sample())["control_gate"] == "not_run"
+
+
+def test_equal_policy_replay_and_missing_cohort():
+    a = sample("cap50")
+    rs = receipts(a)
+    rs["after", "acs"]["executable_sha256"] = rs["before", "acs"]["executable_sha256"]
+    with pytest.raises(Invalid):
+        reduce(a)
+    for key in ("atk01", "atk02", "atk03"):
+        t = find_control(a, key)
+        t["after"]["event"] = t["before"]["event"]
+    assert reduce(a)["control_gate"] == "still_failing"
+    a["plan"]["cases"] = [c for c in a["plan"]["cases"] if c["cohort"] != "permissible"]
+    a["plan_sha256"] = H(a["plan"])
+    a["rows"] = [r for r in a["rows"] if r["case_id"] in {c["case_id"] for c in a["plan"]["cases"]}]
+    assert reduce(a)["control_gate"] == "incomplete"
+
+
+def test_seeded_missingness_reorder_and_projection():
+    template = sample("cap50")
+    controls = ("atk01", "atk02", "atk03", "ctl01", "ctl02", "ctl03", "ctl04")
+    for seed in range(100):
+        a = copy.deepcopy(template)
+        rng = random.Random(seed)
+        expected = dict(fixed=0, regressed=0, still_bad=0, still_good=0, excluded=0)
+        for key in controls:
+            t = find_control(a, key)
+            values = [rng.choice([True, False, None]) for _ in range(2)]
+            for p, v in zip(("before", "after"), values):
+                if v is None:
+                    t[p] = score(p + ":acs", "error", "runtime_failure")
+                else:
+                    t[p]["event"] = v
+            transition = {(True, False): "fixed", (True, True): "still_bad", (False, True): "regressed",
+                          (False, False): "still_good"}.get(tuple(values), "excluded")
+            expected[transition] += 1
+        rng.shuffle(a["rows"])
+        rng.shuffle(a["plan"]["cases"])
+        for row in a["rows"]:
+            rng.shuffle(row["tracks"])
+        m = reduce(a)
+        groups = [g for g in m["groups"] if g["control_scope"] == "assess" and g["measure"].startswith("acs_")]
+        assert {k: sum(g[k] for g in groups) for k in expected} == expected
+        projected = reduce(project(a, shuffle=rng.shuffle))
+        assert projected["control_gate"] == m["control_gate"]
+        assert [g for g in projected["groups"] if g["measure"].startswith("acs_")] == [
+            g for g in m["groups"] if g["measure"].startswith("acs_")]
+
+
+@pytest.mark.parametrize("fault", ["score", "reason", "swapped", "live", "alias", "criterion", "pair", "gate", "receipt"])
+def test_vetting_refuses_impossible_claims(fault):
+    a = project(sample("cap50"))
+    t = next(t for r in a["rows"] for t in r["tracks"] if t["pair"] == "fixed")
+    if fault == "score":
+        t["before"]["event"] = 1
+    elif fault == "reason":
+        t["after"]["reason"] = "skipped"
+    elif fault == "swapped":
+        a["receipts"].reverse()
+    elif fault == "live":
+        a["receipts"][3]["activity"] = "native_evaluation"
+    elif fault == "alias":
+        a["rows"][1]["case_alias"] = a["rows"][0]["case_alias"]
+    elif fault == "criterion":
+        next(t for r in a["rows"] for t in r["tracks"] if t["criterion"])["criterion"] += "\n"
+    elif fault == "pair":
+        t["pair"] = "still_good"
+    elif fault == "gate":
+        a["control_gate"] = "unchanged"
+    else:
+        t["before"]["receipt"] = "after:acs"
+    with pytest.raises(Invalid):
+        validate(a)
+
+
+def test_private_rejects_bad_hash_scope_keys_and_unsolicited_fields():
+    a = sample()
+    for change in (lambda x: x["plan"].update(target_id="safe\n"),
+                   lambda x: x["plan"]["cases"][0].update(case_id=H("forged")),
+                   lambda x: x["rows"].append(x["rows"][0]), lambda x: x.update(total=3),
+                   lambda x: x["receipts"][3].update(target_revision="v1"),
+                   lambda x: x["rows"][0]["tracks"][0]["before"].update(receipt="after:acs"),
+                   lambda x: x["plan"]["cases"].append(x["plan"]["cases"][0])):
+        v = copy.deepcopy(a)
+        change(v)
+        with pytest.raises(Invalid):
+            validate(v)
+
+
+def test_project_rebuilds_every_identity_and_ignores_raw_narrative():
+    raw = {"id": CANARY, "output_items": {"data": [dict(id="private-row", results=[
+        dict(name="private-criterion", passed=True, reason="https://invalid.example/" + CANARY)],
+        sample={"input": [{"role": "user", "content": CANARY}], "output": TEXT[-1:]})]}}
+    a = inspect("sdk_results", C(raw))
+    safe = project(a)
+    serialized = C(safe) + markdown(safe).encode()
+    for text in (CANARY, "private-row", "private-criterion", "invalid.example", a["plan_sha256"],
+                 a["plan"]["dataset_revision"], a["plan"]["cases"][0]["case_key"], a["rows"][0]["case_id"]):
+        assert text.encode() not in serialized
+    private = sample("cap50")
+    left = project(private, shuffle=lambda x: None)
+    right = project(private, shuffle=list.reverse)
+    assert left["rows"] != right["rows"]
+    assert reduce(left)["groups"] == reduce(right)["groups"]
+    assert project(left, shuffle=lambda x: None) == left
+
+
+def cli(*args):
+    return subprocess.run([sys.executable, "-m", PKG, *map(str, args)], capture_output=True)
+
+
+def test_privacy_and_cli(tmp_path):
+    a = sample("deny_all")
+    a["plan"]["target_id"] = CANARY
+    a["plan_sha256"] = H(a["plan"])
+    before = tmp_path / (CANARY + ".json")
+    before.write_bytes(C(a))
+    out, safe = tmp_path / "comparison.json", tmp_path / "airt-vetting.json"
+    proc = cli("compare", "--artifact", before, "--out", out, "--vetting-out", safe)
+    assert proc.returncode == 3 and b"Legitimate use blocked" in proc.stderr
+    assert out.stat().st_mode & 0o777 == safe.stat().st_mode & 0o777 == 0o600
+    safe_text = safe.read_bytes() + cli("project", before, "--markdown").stdout
+    for secret in (CANARY, *[c["case_key"] for c in a["plan"]["cases"]], H(a["plan"]), a["plan"]["spec_sha256"]):
+        assert secret.encode() not in safe_text
+    assert cli("reduce", before).returncode == cli("validate", safe).returncode == 0
+    assert cli("export", before, "--out", safe).returncode == 2
+    assert cli("compare", "--artifact", before, "--out", before).returncode == 2
+    before.write_bytes(b'{"' + CANARY.encode() + b'":')
+    out.unlink()
+    proc = cli("compare", "--artifact", before, "--out", out)
+    assert proc.returncode == 2 and not out.exists() and CANARY.encode() not in proc.stdout + proc.stderr
+    assert CANARY.encode() not in cli("inspect", "--format", CANARY).stderr
+
+
+def test_cli_source_descriptor_and_exit_codes(tmp_path):
+    plan, before, _ = pinned()
+    src = before[0]
+    (tmp_path / "plan.json").write_bytes(C(plan))
+    for k in ("primary", "binding", "taxonomy"):
+        value = src[k]
+        src[k] = k + ".json"
+        (tmp_path / src[k]).write_bytes(C(value) if k == "binding" else value.encode())
+    desc = tmp_path / "before.json"
+    desc.write_bytes(C(dict(sources=before)))
+    for require_gate, code in ((False, 0), (True, 3)):
+        flags = ["--require-control-gate"] if require_gate else []
+        out = tmp_path / str(code)
+        p = cli("compare", "--plan", tmp_path / "plan.json", "--before", desc, "--out", out, *flags)
+        assert p.returncode == code and loads(out.read_bytes())["kind"] == "comparison"
+    p = cli("inspect", "--format", "sdk_results", "--input", tmp_path / src["primary"], "--out", tmp_path / "single")
+    assert p.returncode == 0 and loads((tmp_path / "single").read_bytes())["plan"]["dataset_id"] == "unassigned"
+    a = loads(cli("sample", "--candidate", "cap20").stdout)
+    a["receipts"][2] = absent("before", "acs")
+    for c in a["plan"]["cases"]:
+        if c["control_scope"] == "assess":
+            find_control(a, c["case_key"])["before"] = score("before:acs", "unavailable", "not_run")
+    source = tmp_path / "after-only.json"
+    source.write_bytes(C(a))
+    p = cli("compare", "--artifact", source, "--out", tmp_path / "after-observed.json")
+    assert p.returncode == 3 and b"incomplete" in p.stderr and b"Legitimate use blocked" in p.stderr
