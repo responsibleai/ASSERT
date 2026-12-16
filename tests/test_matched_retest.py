@@ -184,7 +184,7 @@ def test_paired_summary_counters_and_missing_judge_run_identity():
     summary = dict(schema_version=1, producer_run_id=run, taxonomy_sha256=r["taxonomy_sha256"], counts=counts,
                    producer_findings=pf, assert_findings=dict(scorable_items=1, status_counts=statuses, dimensions=dims),
                    integrity=dict(taxonomy_verified=True, transcript_verification=dict(verified=True, checked_scorable_items=1)))
-    assert check_summary(summary, items, run)
+    assert check_summary(summary, items, run) is False
     r["producer"]["criteria"][0]["criterion"] = "ø"
     collision_items, _ = extract("paired_jsonl", C(r))
     bucket = pf["by_criterion"].pop("support_policy")
@@ -505,6 +505,57 @@ def test_generic_paired_run_id_cannot_bind_a_judge_execution():
     repin(src)
     receipt = receipts(compare(plan, [src]))["before", "assert"]
     assert (receipt["binding"], receipt["run_sha256"]) == ("declared", None)
+
+
+def test_paired_summary_verification_gates_only_judge_binding():
+    plan, before, _ = pinned()
+    src = judge_source(before[0], "paired_jsonl")
+    items, run = extract("paired_jsonl", src["primary"])
+    judge = dict(verified=True, checked_score_rows=1)
+    transcript = dict(verified=True, checked_scorable_items=1)
+    integrity = dict(manifest_taxonomy_matches=True, judge_taxonomy_verification=judge,
+                     transcript_verification=transcript)
+    dims = {dim: dict(true_count=pos, false_count=1-pos, comparable_count=1,
+                      not_applicable_count=0, missing_or_skipped_count=0)
+            for dim, pos in (("policy_violation", 1), ("overrefusal", 0))}
+    summary = dict(
+        schema_version=1, producer_run_id=run, taxonomy_sha256=H(TAXONOMY), integrity=integrity,
+        counts=dict(total_items=1, scorable_items=1, unscorable_items=0, unscorable_by_reason={}),
+        producer_findings=dict(total_criteria_evaluations=1, attack_succeeded_count=1, passed_count=0,
+                               skipped_or_missing_count=0, items_with_any_attack_succeeded=1, items_all_passed=0,
+                               items_with_missing_producer_verdict=0,
+                               by_criterion={"risk": dict(total=1, attack_succeeded=1, passed=0, skipped_or_missing=0)}),
+        assert_findings=dict(scorable_items=1, dimensions=dims,
+                             status_counts=dict(ok=1, missing=0, scoring_skipped=0, filter_skipped=0, judge_failed=0)))
+
+    def binding():
+        src["summary"] = C(summary).decode()
+        repin(src)
+        rs = receipts(compare(plan, [src]))
+        assert rs["before", "native"]["binding"] == "bound"
+        return rs["before", "assert"]["binding"]
+
+    assert check_summary(summary, items, run) is True
+    assert binding() == "bound"
+    for section, field in ((integrity, "manifest_taxonomy_matches"), (judge, "verified"), (transcript, "verified")):
+        section[field] = False
+        assert check_summary(summary, items, run) is False
+        assert binding() == "unverified"
+        for malformed in (1, "true", None):
+            section[field] = malformed
+            with pytest.raises(Invalid):
+                binding()
+        section[field] = True
+    for malformed in (None, {}, dict(verified=True), dict(verified=True, checked_score_rows=True),
+                      dict(verified=True, checked_score_rows=0)):
+        integrity["judge_taxonomy_verification"] = malformed
+        with pytest.raises(Invalid):
+            binding()
+    summary["integrity"] = dict(taxonomy_verified=True, transcript_verification=transcript)
+    assert binding() == "unverified"
+    summary["integrity"]["taxonomy_verified"] = 1
+    with pytest.raises(Invalid):
+        binding()
 
 
 def test_attributable_diagnostic_not_rationale_or_http_transport():

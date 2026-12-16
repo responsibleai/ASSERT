@@ -164,9 +164,10 @@ def _source(artifact, p, source, sdk_evidence):
         taxonomy = plan["spec_sha256"]
     if fmt == "paired_jsonl":
         require(all(x.taxonomy == plan["spec_sha256"] for x in items.values()), "Paired taxonomy mismatch.")
+    summary_verified = None
     if source["summary"] is not None:
         require(fmt == "paired_jsonl")
-        check_summary(obj(loads(source["summary"])), list(items.values()), run)
+        summary_verified = check_summary(obj(loads(source["summary"])), list(items.values()), run)
     by_case = {c["case_key"]: c for c in plan["cases"]}
     mapping = _index(b["map"], TYPE[fmt], by_case)
     require(items.keys() <= mapping.keys(), "Source item missing a roster binding.")
@@ -254,6 +255,9 @@ def _source(artifact, p, source, sdk_evidence):
                 strength[lane].append(verified and taxonomy and s["attempt_sha256"] and not item.id.startswith("rowsha:"))
     require(not diagnostics)
     for lane, checks in strength.items():
+        if lane == "assert" and summary_verified is False:
+            rs[p, lane]["binding"] = "unverified"
+            continue
         rs[p, lane]["binding"] = ("unverified" if b["input_class"] == "unattributed_import" else
                                   "bound" if checks and all(checks) else "declared")
 

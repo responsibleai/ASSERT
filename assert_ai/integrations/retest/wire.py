@@ -371,7 +371,7 @@ def extract(fmt: str, raw: bytes | str):
 
 
 def check_summary(summary, items, run):
-    """Check declared producer counts, never use them as reducer inputs."""
+    """Validate counts and return whether the producer verified all three integrity checks."""
     require(type(summary.get("schema_version")) is int and summary["schema_version"] == 1)
     require(summary.get("producer_run_id") == run and all(summary.get("taxonomy_sha256") == x.taxonomy for x in items))
     scorable = [x for x in items if x.inference_key]
@@ -429,7 +429,20 @@ def check_summary(summary, items, run):
             count(dims, k, n)
     integrity = obj(summary.get("integrity"))
     tr = obj(integrity.get("transcript_verification"))
-    require(type(integrity.get("taxonomy_verified")) is bool and type(tr.get("verified")) is bool)
+    require(type(tr.get("verified")) is bool)
     if tr["verified"]:
         count(tr, "checked_scorable_items", len(scorable))
-    return integrity["taxonomy_verified"] and tr["verified"]
+    elif "checked_scorable_items" in tr:
+        checked = tr["checked_scorable_items"]
+        require(type(checked) is int and 0 <= checked <= len(scorable))
+    if "taxonomy_verified" in integrity:
+        # Legacy summaries attested only the manifest, never the judge's taxonomy.
+        require(type(integrity["taxonomy_verified"]) is bool)
+        require("manifest_taxonomy_matches" not in integrity and "judge_taxonomy_verification" not in integrity)
+        return False
+    judge = obj(integrity.get("judge_taxonomy_verification"))
+    require(type(integrity.get("manifest_taxonomy_matches")) is bool and type(judge.get("verified")) is bool)
+    checked = judge.get("checked_score_rows")
+    require(type(checked) is int and 0 <= checked <= len(scorable))
+    require(not judge["verified"] or checked == len(scorable))
+    return integrity["manifest_taxonomy_matches"] and judge["verified"] and tr["verified"]
