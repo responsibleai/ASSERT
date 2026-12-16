@@ -271,8 +271,12 @@ Request text is retained where the export provides it, but a response-only expor
 establish request context or prove tool enforcement. A recorded tool request without an
 execution receipt is an attempted action, not proof of a side effect.
 
-Imports retain final outputs recorded on root chain/agent spans and structured tool
-requests in message history. Matching parent/child outputs are deduplicated only when
+When judging, untagged spans inherit the nearest ancestor's grouping attribute in the
+same trace, falling back to the trace ID. `--parse-only` does not inherit attributes.
+Imports retain replies recorded on root chain/agent spans and structured tool
+requests in message history. For LangGraph state, only a final assistant message
+is treated as a reply, not the serialized state or nested chain/agent outputs.
+Matching parent/child outputs are deduplicated only when
 the span lineage identifies the child; tool history is correlated by call ID, name,
 and arguments. Conflicting recorded results or contradictory causal relationships
 at tied timestamps fail the import instead of choosing silently.

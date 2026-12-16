@@ -611,6 +611,52 @@ def write_spans(path, records):
     )
 
 
+def test_judging_inherits_nearest_session_within_trace_only(tmp_path):
+    root = span("root", "CHAIN", **{"input.value": "Check.", "output.value": "Done."})
+    tool = span("root", "TOOL", **{"tool.name": "check", "output.value": "ok"})
+    tool["attributes"] = [a for a in tool["attributes"] if a["key"] != "session.id"]
+    tool["parentSpanId"] = root["spanId"]
+    nested = span("override", "AGENT")
+    nested.update(traceId=root["traceId"], parentSpanId=root["spanId"])
+    wrapper = dict(tool, spanId="wrapper", parentSpanId=nested["spanId"], attributes=[])
+    inner = dict(tool, spanId="inner", parentSpanId="wrapper")
+    orphan = dict(tool, traceId="other")
+    path = tmp_path / "traces.json"
+    write_spans(path, [tool, inner, orphan, wrapper, nested, root])
+
+    rows = {r["metadata"]["session_id"]: r for r in parse_otel_traces(path, include_inputs=True)}
+    assert set(rows) == {"root", "override", "other"}
+    assert [e["edit"]["type"] for e in rows["root"]["events"]] == [
+        "add_message", "tool_call", "add_message",
+    ]
+    assert "inner" in rows["override"]["metadata"]["span_ids"]
+    assert {r["metadata"]["session_id"] for r in parse_otel_traces(path)} == {
+        "root", "override", "trace-root", "other",
+    }
+
+
+@pytest.mark.parametrize("kind", ["CHAIN", "AGENT"])
+@pytest.mark.parametrize("reply", [None, {"type": "ai", "content": "Done."},
+                                   {"role": "assistant", "content": "Done."}])
+def test_langgraph_only_final_root_reply_is_evidence(tmp_path, kind, reply):
+    messages = [{"role": "user", "content": "Check."}]
+    if reply:
+        messages.append(reply)
+    state = json.dumps({"messages": messages, "internal": "not a reply"})
+    root = span("graph", kind, **{"input.value": "Check.", "output.value": state})
+    child = span("graph", kind, **{"output.value": state})
+    child.update(spanId="child", parentSpanId=root["spanId"])
+    intermediate = span("graph", kind, **{"output.value": "Internal node."})
+    intermediate.update(spanId="node", parentSpanId=root["spanId"])
+    path = tmp_path / "traces.json"
+    write_spans(path, [root, child, intermediate])
+    [row] = parse_otel_traces(path, include_inputs=True)
+    assert [e["edit"]["message"] for e in row["events"]] == [
+        {"role": "user", "content": "Check."},
+    ] + ([{"role": "assistant", "content": "Done."}] if reply else [])
+    assert row["metadata"]["target_evidence_present"] is bool(reply)
+
+
 def genai_span(session, kind, **attrs):
     record = span(session, kind, **attrs)
     record["attributes"] = [

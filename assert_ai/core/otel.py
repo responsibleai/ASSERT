@@ -144,7 +144,7 @@ def parse_otel_traces(
         }
     """
     spans = _parse_otlp_json(Path(path))
-    grouped = _group_spans(spans, group_by)
+    grouped = _group_spans(spans, group_by, inherit=include_inputs)
 
     rows = []
     for session_id, session_spans in grouped.items():
@@ -303,11 +303,22 @@ def _sdk_events_to_otlp(events: Any) -> list[dict[str, Any]]:
 def _group_spans(
     spans: list[OTelSpan],
     group_key: str,
+    *,
+    inherit: bool = False,
 ) -> dict[str, list[OTelSpan]]:
     """Group spans by a session/conversation attribute."""
+    by_id = {(s.trace_id, s.span_id): s for s in spans} if inherit else {}
     groups: dict[str, list[OTelSpan]] = {}
     for span in spans:
-        session_id = str(span.attributes.get(group_key, span.trace_id))
+        source = span
+        visited = {span.span_id}
+        while inherit and group_key not in source.attributes and source.parent_span_id:
+            parent = by_id.get((span.trace_id, source.parent_span_id))
+            if parent is None or parent.span_id in visited:
+                break
+            visited.add(parent.span_id)
+            source = parent
+        session_id = str(source.attributes.get(group_key, span.trace_id))
         groups.setdefault(session_id, []).append(span)
     return groups
 
@@ -889,7 +900,21 @@ def _import_call_key(
 
 
 def _import_output_text(span: OTelSpan) -> str:
+    orchestration = span.kind in {"CHAIN", "AGENT"}
+    if orchestration and span.parent_span_id:
+        return ""
     value = _span_output_value(span)
+    if orchestration and span.convention == "openinference":
+        # LangGraph can export the entire state, including the request and prior turns.
+        state = _coerce_json(value)
+        if isinstance(state, (dict, list)):
+            messages = state.get("messages", [state]) if isinstance(state, dict) else state
+            if not isinstance(messages, list) or not messages:
+                return ""
+            final = messages[-1]
+            if isinstance(final, dict) and final.get("role", final.get("type")) in ("assistant", "ai"):
+                return _message_text(final)
+            return ""
     return value if isinstance(value, str) else _genai_tool_result_str(value)
 
 
