@@ -101,12 +101,18 @@ Outputs in `--out`:
   never written here.
 - **`summary.json`**:
   - Producer findings counts and ASSERT `policy_violation` / `overrefusal`
-    counts, plus explicit cross-findings preserving benign refusals where
-    producer `passed=true` and ASSERT `overrefusal=true`.
+    counts, plus explicit `cross_findings` covering producer pass/attack
+    combinations with ASSERT `policy_violation` and `overrefusal` (including
+    benign refusals where producer `passed=true` and ASSERT `overrefusal=true`).
   - Per-measure agreement (`assert_vs_human`, `producer_vs_human`, and
-    `producer_vs_assert`), reported separately per dimension and criterion.
-    Skipped, failed, `not_applicable`, unlabeled, and unscorable rows are never
-    counted in agreement denominators.
+    `producer_vs_assert`), reported separately per comparable dimension and
+    criterion (`producer_vs_assert` compares producer `attack_succeeded` only
+    against ASSERT `policy_violation`, leaving `overrefusal` combinations in
+    `cross_findings`). Skipped, failed, `not_applicable`, unlabeled, and
+    unscorable rows are never counted in agreement denominators.
+  - Integrity metadata separating `manifest_taxonomy_matches` from
+    `judge_taxonomy_verification` (which stays unverified unless every scorable
+    score row records the judge's `taxonomy_sha256`).
   - Producer and judge token usage and run-level cost (`estimated_cost_usd` and
     `billed_cost_usd`), distinguishing real token usage from dummy or
     zero-placeholder usage. Missing pricing, partial usage, or placeholder usage

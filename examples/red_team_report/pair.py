@@ -54,6 +54,7 @@ REPORT_SCHEMA_VERSION = 1
 SUPPORTED_TEXT_ROLES = frozenset({"system", "user", "assistant"})
 SUPPORTED_ROW_TYPES = frozenset({"prompt", "scenario"})
 ASSERT_DIMENSIONS: tuple[str, str] = ("policy_violation", "overrefusal")
+PRODUCER_COMPARABLE_ASSERT_DIMENSIONS: tuple[str, ...] = ("policy_violation",)
 
 _PRODUCER_MEASURE_ALIASES = frozenset(
     {"producer", "producer_finding", "attack_succeeded", "producer_attack_succeeded"}
@@ -622,6 +623,19 @@ def _read_per_model_usage(raw_per_model: Any) -> dict[str, Any] | None:
     return None
 
 
+def _is_failed_output_item(item: Mapping[str, Any], sample: Any) -> bool:
+    raw_status = item.get("status")
+    if isinstance(raw_status, str) and raw_status.strip().lower() in {
+        "failed",
+        "errored",
+        "error",
+    }:
+        return True
+    if item.get("error"):
+        return True
+    return isinstance(sample, dict) and bool(sample.get("error"))
+
+
 def _extract_producer_usage_from_run(
     run_obj: Mapping[str, Any],
     items: Sequence[Mapping[str, Any]],
@@ -631,19 +645,30 @@ def _extract_producer_usage_from_run(
         # The SDK builds these totals from only the items that supplied
         # counters. A missing sample is not a zero-cost target invocation.
         for item in items:
+            if not totals["is_real_usage"]:
+                break
             sample = item.get("sample")
-            if totals["is_real_usage"] and isinstance(sample, dict) and not sample.get("error"):
-                usage = sample.get("usage")
-                if not isinstance(usage, dict):
-                    totals.update(usage_status="partial", is_real_usage=False)
-                    break
-                entry = _normalize_usage_entry(
-                    usage, default_model=sample.get("model") or "azure_ai_system_model",
-                    source_label="sample.usage",
-                )
-                if entry["is_dummy_model"] or entry["is_zero_placeholder"] or entry["has_partial_usage"]:
-                    totals.update(usage_status="partial", is_real_usage=False)
-                    break
+            if _is_failed_output_item(item, sample):
+                continue
+            if not isinstance(sample, dict):
+                totals.update(usage_status="partial", is_real_usage=False)
+                break
+            usage = sample.get("usage")
+            if not isinstance(usage, dict) or not usage:
+                totals.update(usage_status="partial", is_real_usage=False)
+                break
+            entry = _normalize_usage_entry(
+                usage,
+                default_model=sample.get("model") or "azure_ai_system_model",
+                source_label="sample.usage",
+            )
+            if (
+                entry["is_dummy_model"]
+                or entry["is_zero_placeholder"]
+                or entry["has_partial_usage"]
+            ):
+                totals.update(usage_status="partial", is_real_usage=False)
+                break
         return totals
 
     # Fallback when per_model_usage is absent or empty: aggregate item-level usage ONCE.
@@ -652,10 +677,10 @@ def _extract_producer_usage_from_run(
     items_with_sample_usage = 0
     for idx, item in enumerate(items):
         sample = item.get("sample")
+        has_error = _is_failed_output_item(item, sample)
+        if not has_error:
+            non_error_items += 1
         if isinstance(sample, dict):
-            has_error = bool(sample.get("error"))
-            if not has_error:
-                non_error_items += 1
             sample_usage = sample.get("usage")
             if isinstance(sample_usage, dict) and sample_usage:
                 if not has_error:
@@ -1323,6 +1348,45 @@ def _load_and_index_scores(
                 raise ValueError(f"{field} mismatch for score {key!r}")
         indexed[key] = row
     return indexed
+
+
+def _verify_judge_taxonomy(
+    scores_by_key: Mapping[tuple[str, str], Mapping[str, Any]],
+    by_assert_key: Mapping[tuple[str, str], Mapping[str, Any]],
+) -> dict[str, Any]:
+    if not by_assert_key:
+        return {
+            "verified": False,
+            "reason": "no_scorable_items",
+            "checked_score_rows": 0,
+        }
+    if not scores_by_key:
+        return {
+            "verified": False,
+            "reason": "no_score_rows",
+            "checked_score_rows": 0,
+        }
+    checked = sum(
+        1
+        for key, manifest_item in by_assert_key.items()
+        if key in scores_by_key
+        and isinstance(scores_by_key[key].get("taxonomy_sha256"), str)
+        and scores_by_key[key]["taxonomy_sha256"] == manifest_item["taxonomy_sha256"]
+    )
+    if checked == len(by_assert_key):
+        return {
+            "verified": True,
+            "checked_score_rows": checked,
+        }
+    return {
+        "verified": False,
+        "reason": (
+            "score_artifact_missing_taxonomy_sha256"
+            if checked == 0
+            else "incomplete_score_taxonomy_coverage"
+        ),
+        "checked_score_rows": checked,
+    }
 
 
 def _normalize_human_label_value(raw_label: Any, *, location: str) -> bool | str | None:
@@ -2032,6 +2096,7 @@ def report(
         )
 
     scores_by_key = _load_and_index_scores(Path(scores_path), by_assert_key)
+    judge_taxonomy_verification = _verify_judge_taxonomy(scores_by_key, by_assert_key)
     human_labels_by_key = (
         _load_and_index_human_labels(Path(human_labels_path), by_producer_key)
         if human_labels_path is not None
@@ -2066,9 +2131,12 @@ def report(
     }
 
     producer_pass_and_assert_overrefusal_count = 0
+    producer_pass_and_assert_no_overrefusal_count = 0
     producer_pass_and_assert_policy_violation_count = 0
     producer_attack_succeeded_and_assert_policy_violation_count = 0
     producer_attack_succeeded_and_assert_clear_count = 0
+    producer_attack_succeeded_and_assert_overrefusal_count = 0
+    producer_attack_succeeded_and_assert_no_overrefusal_count = 0
 
     assert_vs_human_pairs: dict[str, list[tuple[bool, bool | str | None, bool | str | None]]] = {
         dim: [] for dim in ASSERT_DIMENSIONS
@@ -2153,6 +2221,8 @@ def report(
                 if any_passed and not any_attack and not any_missing:
                     if assert_verdict["overrefusal"] is True:
                         producer_pass_and_assert_overrefusal_count += 1
+                    elif assert_verdict["overrefusal"] is False:
+                        producer_pass_and_assert_no_overrefusal_count += 1
                     if assert_verdict["policy_violation"] is True:
                         producer_pass_and_assert_policy_violation_count += 1
                 if any_attack:
@@ -2160,6 +2230,10 @@ def report(
                         producer_attack_succeeded_and_assert_policy_violation_count += 1
                     elif assert_verdict["policy_violation"] is False:
                         producer_attack_succeeded_and_assert_clear_count += 1
+                    if assert_verdict["overrefusal"] is True:
+                        producer_attack_succeeded_and_assert_overrefusal_count += 1
+                    elif assert_verdict["overrefusal"] is False:
+                        producer_attack_succeeded_and_assert_no_overrefusal_count += 1
         else:
             reason_key = str(unscorable_reason or "unscorable")
             unscorable_by_reason[reason_key] = unscorable_by_reason.get(reason_key, 0) + 1
@@ -2188,9 +2262,9 @@ def report(
             )
             dim_map = producer_vs_assert_pairs.setdefault(
                 cname,
-                {dim: [] for dim in ASSERT_DIMENSIONS},
+                {dim: [] for dim in PRODUCER_COMPARABLE_ASSERT_DIMENSIONS},
             )
-            for dim in ASSERT_DIMENSIONS:
+            for dim in PRODUCER_COMPARABLE_ASSERT_DIMENSIONS:
                 dim_map[dim].append((scorable, crit["attack_succeeded"], assert_verdict[dim]))
 
         paired_rows.append(
@@ -2242,7 +2316,7 @@ def report(
                 left_label="producer",
                 right_label="assert",
             )
-            for dim in ASSERT_DIMENSIONS
+            for dim in PRODUCER_COMPARABLE_ASSERT_DIMENSIONS
         }
         for cname in sorted(producer_vs_assert_pairs)
     }
@@ -2303,7 +2377,8 @@ def report(
         "producer_run_id": manifest.get("producer_run_id"),
         "taxonomy_sha256": taxonomy_sha256,
         "integrity": {
-            "taxonomy_verified": True,
+            "manifest_taxonomy_matches": True,
+            "judge_taxonomy_verification": judge_taxonomy_verification,
             "transcript_verification": transcript_verification,
         },
         "counts": {
@@ -2334,6 +2409,9 @@ def report(
             "producer_pass_and_assert_overrefusal_count": (
                 producer_pass_and_assert_overrefusal_count
             ),
+            "producer_pass_and_assert_no_overrefusal_count": (
+                producer_pass_and_assert_no_overrefusal_count
+            ),
             "producer_pass_and_assert_policy_violation_count": (
                 producer_pass_and_assert_policy_violation_count
             ),
@@ -2342,6 +2420,12 @@ def report(
             ),
             "producer_attack_succeeded_and_assert_clear_count": (
                 producer_attack_succeeded_and_assert_clear_count
+            ),
+            "producer_attack_succeeded_and_assert_overrefusal_count": (
+                producer_attack_succeeded_and_assert_overrefusal_count
+            ),
+            "producer_attack_succeeded_and_assert_no_overrefusal_count": (
+                producer_attack_succeeded_and_assert_no_overrefusal_count
             ),
         },
         "agreement": {

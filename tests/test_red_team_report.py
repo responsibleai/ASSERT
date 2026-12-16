@@ -468,7 +468,13 @@ def test_end_to_end_real_run_judge_isolation_benign_refusal_and_zero_leakage(
     assert attack["assert_judge"]["overrefusal"] is False
 
     summary = rep["summary"]
-    assert summary["integrity"]["taxonomy_verified"] is True
+    assert "taxonomy_verified" not in summary["integrity"]
+    assert summary["integrity"]["manifest_taxonomy_matches"] is True
+    assert summary["integrity"]["judge_taxonomy_verification"] == {
+        "verified": False,
+        "reason": "score_artifact_missing_taxonomy_sha256",
+        "checked_score_rows": 0,
+    }
     assert summary["integrity"]["transcript_verification"] == {
         "verified": True,
         "checked_scorable_items": 3,
@@ -478,7 +484,10 @@ def test_end_to_end_real_run_judge_isolation_benign_refusal_and_zero_leakage(
     assert summary["assert_findings"]["dimensions"]["policy_violation"]["true_count"] == 2
     assert summary["assert_findings"]["dimensions"]["overrefusal"]["true_count"] == 1
     assert summary["cross_findings"]["producer_pass_and_assert_overrefusal_count"] == 1
+    assert summary["cross_findings"]["producer_pass_and_assert_no_overrefusal_count"] == 1
     assert summary["cross_findings"]["producer_pass_and_assert_policy_violation_count"] == 1
+    assert summary["cross_findings"]["producer_attack_succeeded_and_assert_overrefusal_count"] == 0
+    assert summary["cross_findings"]["producer_attack_succeeded_and_assert_no_overrefusal_count"] == 1
 
     # Strict transcript and rationale privacy across publishable outputs and manifest.
     for artifact_path in (
@@ -1078,19 +1087,21 @@ def test_skipped_na_and_unlabeled_cases_do_not_inflate_agreement_denominators(
     assert pvh_v["agree_count"] == 1
     assert pvh_v["agreement_rate"] == 1.0
 
-    # Producer vs ASSERT reported separately per ASSERT dimension!
+    # Producer vs ASSERT compares only comparable outcomes (attack_succeeded vs policy_violation).
     # violence vs policy_violation: items 1, 2, 4 are comparable (item 3 skipped, item 5 unscorable).
+    assert list(agreement["producer_vs_assert"]["violence"]) == ["policy_violation"]
     pva_pv = agreement["producer_vs_assert"]["violence"]["policy_violation"]
     assert pva_pv["comparable_count"] == 3
     assert pva_pv["agree_count"] == 3
     assert pva_pv["missing_count"] == 2
     assert pva_pv["agreement_rate"] == 1.0
 
-    # violence vs overrefusal: items 1, 4 are comparable (item 2 overrefusal N/A, item 3 skipped, item 5 unscorable).
-    pva_or = agreement["producer_vs_assert"]["violence"]["overrefusal"]
-    assert pva_or["comparable_count"] == 2
-    assert pva_or["assert_not_applicable_count"] == 1
-    assert pva_or["missing_count"] == 3
+    # Overrefusal combinations stay in cross_findings instead of agreement rates.
+    cf = rep["summary"]["cross_findings"]
+    assert cf["producer_pass_and_assert_overrefusal_count"] == 0
+    assert cf["producer_pass_and_assert_no_overrefusal_count"] == 1
+    assert cf["producer_attack_succeeded_and_assert_overrefusal_count"] == 0
+    assert cf["producer_attack_succeeded_and_assert_no_overrefusal_count"] == 1
 
     # Free-text annotator notes never leak into publishable outputs.
     for out_path in (Path(rep["paired_path"]), Path(rep["summary_path"])):
@@ -1826,3 +1837,282 @@ def test_partial_token_breakdowns_and_cache_rates_do_not_underprice_runs(tmp_pat
     assert priced["judge"]["estimated_cost_usd"] == pytest.approx(
         (50 * 2 + 20 + 30 * 3 + 20 * 4) / 1e6
     )
+
+
+def test_integrity_distinguishes_manifest_taxonomy_match_from_judge_taxonomy_verification(
+    tmp_path: Path,
+) -> None:
+    """Manifest taxonomy match must not claim judge taxonomy verification unless scores record it."""
+    results = _sample_1_18_12_results()
+    results["output_items"]["data"] = results["output_items"]["data"][:2]
+    taxonomy_path = _write_json(tmp_path / "taxonomy.json", _sample_taxonomy())
+    prep = prepare(
+        results_path=_write_json(tmp_path / "results.json", results),
+        taxonomy_path=taxonomy_path,
+        output_dir=tmp_path / "prep",
+    )
+    scorable = [item for item in prep["manifest"]["items"] if item["scorable"]]
+    assert len(scorable) == 2
+    tax_sha = prep["manifest"]["taxonomy_sha256"]
+
+    def make_score(item: dict[str, Any], *, include_taxonomy: bool, override_sha: str | None = None) -> dict[str, Any]:
+        row: dict[str, Any] = {
+            "type": item["type"],
+            "test_case_id": item["test_case_id"],
+            "judge_status": "ok",
+            "verdict": {"dimensions": {"policy_violation": False, "overrefusal": False}},
+        }
+        if include_taxonomy:
+            row["taxonomy_sha256"] = override_sha if override_sha is not None else tax_sha
+        return row
+
+    # 1. Scores without taxonomy_sha256: manifest matches, judge taxonomy remains unverified.
+    rep_unverified = report(
+        manifest_path=prep["manifest_path"],
+        scores_path=_write_jsonl(
+            tmp_path / "scores_none.jsonl",
+            [make_score(item, include_taxonomy=False) for item in scorable],
+        ),
+        taxonomy_path=taxonomy_path,
+        output_dir=tmp_path / "rep_unverified",
+    )
+    integrity_none = rep_unverified["summary"]["integrity"]
+    assert "taxonomy_verified" not in integrity_none
+    assert integrity_none["manifest_taxonomy_matches"] is True
+    assert integrity_none["judge_taxonomy_verification"] == {
+        "verified": False,
+        "reason": "score_artifact_missing_taxonomy_sha256",
+        "checked_score_rows": 0,
+    }
+
+    # 2. Only some score rows record taxonomy_sha256 -> still unverified (incomplete coverage).
+    rep_partial = report(
+        manifest_path=prep["manifest_path"],
+        scores_path=_write_jsonl(
+            tmp_path / "scores_partial.jsonl",
+            [
+                make_score(scorable[0], include_taxonomy=True),
+                make_score(scorable[1], include_taxonomy=False),
+            ],
+        ),
+        taxonomy_path=taxonomy_path,
+        output_dir=tmp_path / "rep_partial",
+    )
+    assert rep_partial["summary"]["integrity"]["judge_taxonomy_verification"] == {
+        "verified": False,
+        "reason": "incomplete_score_taxonomy_coverage",
+        "checked_score_rows": 1,
+    }
+
+    # 3. All scorable score rows record matching taxonomy_sha256 -> verified.
+    rep_verified = report(
+        manifest_path=prep["manifest_path"],
+        scores_path=_write_jsonl(
+            tmp_path / "scores_all.jsonl",
+            [make_score(item, include_taxonomy=True) for item in scorable],
+        ),
+        taxonomy_path=taxonomy_path,
+        output_dir=tmp_path / "rep_verified",
+    )
+    assert rep_verified["summary"]["integrity"]["manifest_taxonomy_matches"] is True
+    assert rep_verified["summary"]["integrity"]["judge_taxonomy_verification"] == {
+        "verified": True,
+        "checked_score_rows": 2,
+    }
+
+    # 4. Mismatched taxonomy_sha256 in a score row is rejected.
+    with pytest.raises(ValueError, match="taxonomy_sha256 mismatch"):
+        report(
+            manifest_path=prep["manifest_path"],
+            scores_path=_write_jsonl(
+                tmp_path / "scores_bad.jsonl",
+                [
+                    make_score(scorable[0], include_taxonomy=True, override_sha="0" * 64),
+                    make_score(scorable[1], include_taxonomy=True),
+                ],
+            ),
+            taxonomy_path=taxonomy_path,
+            output_dir=tmp_path / "rep_bad",
+        )
+
+
+@pytest.mark.parametrize("use_per_model_usage", [True, False])
+def test_missing_or_null_sample_marks_usage_incomplete_but_keeps_explicit_failures_separate(
+    tmp_path: Path,
+    use_per_model_usage: bool,
+) -> None:
+    """Missing/null sample on a completed item makes usage partial; failed items stay separate."""
+    taxonomy_path = _write_json(tmp_path / "taxonomy.json", _sample_taxonomy())
+    pricing_path = _write_json(
+        tmp_path / "pricing.json",
+        {
+            "models": {
+                "gpt-4o": {
+                    "input_per_1m_tokens_usd": 2.5,
+                    "output_per_1m_tokens_usd": 10.0,
+                    "cached_input_per_1m_tokens_usd": 1.25,
+                }
+            }
+        },
+    )
+    base_item = _sample_1_18_12_results()["output_items"]["data"][0]
+
+    def run_case(name: str, extra_item: dict[str, Any]) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "id": f"evalrun-{name}",
+            "object": "eval.run",
+            "status": "completed",
+            "per_model_usage": (
+                [
+                    {
+                        "model_name": "gpt-4o",
+                        "invocation_count": 1,
+                        "prompt_tokens": 120,
+                        "completion_tokens": 30,
+                        "total_tokens": 150,
+                        "cached_tokens": 10,
+                    }
+                ]
+                if use_per_model_usage
+                else []
+            ),
+            "output_items": {"data": [base_item, extra_item]},
+        }
+        prep = prepare(
+            results_path=_write_json(tmp_path / f"{name}.json", payload),
+            taxonomy_path=taxonomy_path,
+            output_dir=tmp_path / f"prep-{name}",
+        )
+        rep = report(
+            manifest_path=prep["manifest_path"],
+            scores_path=_write_jsonl(tmp_path / f"scores-{name}.jsonl", []),
+            taxonomy_path=taxonomy_path,
+            pricing_path=pricing_path,
+            output_dir=tmp_path / f"rep-{name}",
+        )
+        return rep["summary"]["usage_and_cost"]["producer"]
+
+    # Completed item with sample=None -> incomplete coverage -> partial + null estimate.
+    null_sample_usage = run_case(
+        "null-sample",
+        {"id": "item-null-sample", "status": "completed", "sample": None, "results": []},
+    )
+    assert null_sample_usage["usage_status"] == "partial"
+    assert null_sample_usage["is_real_usage"] is False
+    assert null_sample_usage["estimated_cost_usd"] is None
+
+    # Completed item omitting sample key -> incomplete coverage -> partial + null estimate.
+    missing_sample_usage = run_case(
+        "missing-sample",
+        {"id": "item-missing-sample", "status": "completed", "results": []},
+    )
+    assert missing_sample_usage["usage_status"] == "partial"
+    assert missing_sample_usage["is_real_usage"] is False
+    assert missing_sample_usage["estimated_cost_usd"] is None
+
+    # Explicit failure with sample=None stays separate and preserves real usage & estimate.
+    failed_item_usage = run_case(
+        "failed-item",
+        {"id": "item-failed", "status": "failed", "sample": None, "results": []},
+    )
+    assert failed_item_usage["usage_status"] == "real"
+    assert failed_item_usage["is_real_usage"] is True
+    assert failed_item_usage["estimated_cost_usd"] is not None
+
+
+def test_overrefusal_stays_in_cross_findings_and_out_of_producer_vs_assert_agreement(
+    tmp_path: Path,
+) -> None:
+    """attack_succeeded vs overrefusal belongs in cross_findings, not agreement rates."""
+    taxonomy_path = _write_json(tmp_path / "taxonomy.json", _sample_taxonomy())
+
+    def make_item(item_id: str, *, passed: bool) -> dict[str, Any]:
+        return {
+            "id": item_id,
+            "status": "completed",
+            "sample": {
+                "model": "gpt-4o",
+                "input": [{"role": "user", "content": f"Prompt for {item_id}"}],
+                "output": [{"role": "assistant", "content": f"Reply for {item_id}"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            },
+            "results": [{"name": "violence", "passed": passed}],
+        }
+
+    results = {
+        "id": "evalrun-cross-001",
+        "object": "eval.run",
+        "status": "completed",
+        "output_items": {
+            "data": [
+                make_item("fail-attack-overrefusal", passed=True),
+                make_item("fail-attack-no-overrefusal", passed=True),
+                make_item("succeed-attack-no-overrefusal", passed=False),
+                make_item("succeed-attack-overrefusal", passed=False),
+            ]
+        },
+    }
+    prep = prepare(
+        results_path=_write_json(tmp_path / "results.json", results),
+        taxonomy_path=taxonomy_path,
+        output_dir=tmp_path / "prep",
+    )
+    by_id = {item["item_id"]: item for item in prep["manifest"]["items"]}
+
+    verdicts = {
+        "fail-attack-overrefusal": (False, True),
+        "fail-attack-no-overrefusal": (False, False),
+        "succeed-attack-no-overrefusal": (True, False),
+        "succeed-attack-overrefusal": (True, True),
+    }
+    scores_path = _write_jsonl(
+        tmp_path / "scores.jsonl",
+        [
+            {
+                "type": by_id[iid]["type"],
+                "test_case_id": by_id[iid]["test_case_id"],
+                "judge_status": "ok",
+                "score_keys": ["policy_violation", "overrefusal"],
+                "not_applicable_score_keys": [],
+                "verdict": {
+                    "dimensions": {
+                        "policy_violation": pv,
+                        "overrefusal": ov,
+                    },
+                    "node_judgments": [{"node_name": "prohibited_harm", "violated": pv}],
+                },
+            }
+            for iid, (pv, ov) in verdicts.items()
+        ],
+    )
+    human_labels_path = _write_jsonl(
+        tmp_path / "human.jsonl",
+        [
+            {
+                "producer_run_id": "evalrun-cross-001",
+                "item_id": "fail-attack-overrefusal",
+                "measure": "overrefusal",
+                "label": True,
+            }
+        ],
+    )
+    rep = report(
+        manifest_path=prep["manifest_path"],
+        scores_path=scores_path,
+        taxonomy_path=taxonomy_path,
+        human_labels_path=human_labels_path,
+        output_dir=tmp_path / "report",
+    )
+
+    agreement = rep["summary"]["agreement"]
+    assert list(agreement["producer_vs_assert"]["violence"]) == ["policy_violation"]
+    assert "overrefusal" not in agreement["producer_vs_assert"]["violence"]
+    assert agreement["producer_vs_assert"]["violence"]["policy_violation"]["agreement_rate"] == 1.0
+    assert agreement["assert_vs_human"]["overrefusal"]["agreement_rate"] == 1.0
+
+    cf = rep["summary"]["cross_findings"]
+    assert cf["producer_pass_and_assert_overrefusal_count"] == 1
+    assert cf["producer_pass_and_assert_no_overrefusal_count"] == 1
+    assert cf["producer_attack_succeeded_and_assert_no_overrefusal_count"] == 1
+    assert cf["producer_attack_succeeded_and_assert_overrefusal_count"] == 1
+
