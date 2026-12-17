@@ -275,7 +275,9 @@ When judging, untagged spans inherit the nearest ancestor's grouping attribute i
 same trace, falling back to the trace ID. `--parse-only` does not inherit attributes.
 Imports retain replies recorded on root chain/agent spans and structured tool
 requests in message history. For LangGraph state, only a final assistant message
-is treated as a reply, not the serialized state or nested chain/agent outputs.
+is treated as a reply, including serialized LangChain `ai` messages with `data.content`.
+Nested chain/agent outputs are ignored. A root output explicitly marked `text/plain`
+is preserved literally, even when the text is valid JSON.
 Matching parent/child outputs are deduplicated only when
 the span lineage identifies the child; tool history is correlated by call ID, name,
 and arguments. Conflicting recorded results or contradictory causal relationships

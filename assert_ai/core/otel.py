@@ -905,6 +905,8 @@ def _import_output_text(span: OTelSpan) -> str:
         return ""
     value = _span_output_value(span)
     if orchestration and span.convention == "openinference":
+        if isinstance(value, str) and span.attributes.get("output.mime_type") == "text/plain":
+            return value
         # LangGraph can export the entire state, including the request and prior turns.
         state = _coerce_json(value)
         if isinstance(state, (dict, list)):
@@ -913,6 +915,8 @@ def _import_output_text(span: OTelSpan) -> str:
                 return ""
             final = messages[-1]
             if isinstance(final, dict) and final.get("role", final.get("type")) in ("assistant", "ai"):
+                if final.get("type") == "ai" and isinstance(final.get("data"), dict):
+                    return _message_text(final) or _message_text(final["data"])
                 return _message_text(final)
             return ""
     return value if isinstance(value, str) else _genai_tool_result_str(value)

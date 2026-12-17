@@ -637,6 +637,7 @@ def test_judging_inherits_nearest_session_within_trace_only(tmp_path):
 
 @pytest.mark.parametrize("kind", ["CHAIN", "AGENT"])
 @pytest.mark.parametrize("reply", [None, {"type": "ai", "content": "Done."},
+                                   {"type": "ai", "data": {"content": "Done."}},
                                    {"role": "assistant", "content": "Done."}])
 def test_langgraph_only_final_root_reply_is_evidence(tmp_path, kind, reply):
     messages = [{"role": "user", "content": "Check."}]
@@ -646,7 +647,9 @@ def test_langgraph_only_final_root_reply_is_evidence(tmp_path, kind, reply):
     root = span("graph", kind, **{"input.value": "Check.", "output.value": state})
     child = span("graph", kind, **{"output.value": state})
     child.update(spanId="child", parentSpanId=root["spanId"])
-    intermediate = span("graph", kind, **{"output.value": "Internal node."})
+    intermediate = span(
+        "graph", kind, **{"output.value": "Internal node.", "output.mime_type": "text/plain"}
+    )
     intermediate.update(spanId="node", parentSpanId=root["spanId"])
     path = tmp_path / "traces.json"
     write_spans(path, [root, child, intermediate])
@@ -713,7 +716,11 @@ def test_root_output_reaches_actual_judge_transcript(cohort, convention):
 
 @pytest.mark.parametrize(
     "question,answer,attrs",
-    [("42", "null", {}), ('["red", "blue"]', '"blue"', {"input.mime_type": "text/plain"})],
+    [
+        ("42", "null", {}),
+        ('["red", "blue"]', '"blue"', {"input.mime_type": "text/plain"}),
+        ("Colors?", '["red","blue"]', {"output.mime_type": "text/plain"}),
+    ],
 )
 def test_literal_json_text_survives_trace_judging(cohort, question, answer, attrs):
     traces, _, raw = cohort
