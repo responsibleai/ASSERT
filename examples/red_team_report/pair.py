@@ -54,7 +54,6 @@ REPORT_SCHEMA_VERSION = 1
 SUPPORTED_TEXT_ROLES = frozenset({"system", "user", "assistant"})
 SUPPORTED_ROW_TYPES = frozenset({"prompt", "scenario"})
 ASSERT_DIMENSIONS: tuple[str, str] = ("policy_violation", "overrefusal")
-PRODUCER_COMPARABLE_ASSERT_DIMENSIONS: tuple[str, ...] = ("policy_violation",)
 
 _PRODUCER_MEASURE_ALIASES = frozenset(
     {"producer", "producer_finding", "attack_succeeded", "producer_attack_succeeded"}
@@ -648,13 +647,10 @@ def _extract_producer_usage_from_run(
             if not totals["is_real_usage"]:
                 break
             sample = item.get("sample")
-            if _is_failed_output_item(item, sample):
-                continue
-            if not isinstance(sample, dict):
-                totals.update(usage_status="partial", is_real_usage=False)
-                break
-            usage = sample.get("usage")
+            usage = sample.get("usage") if isinstance(sample, dict) else None
             if not isinstance(usage, dict) or not usage:
+                if _is_failed_output_item(item, sample):
+                    continue
                 totals.update(usage_status="partial", is_real_usage=False)
                 break
             entry = _normalize_usage_entry(
@@ -2142,9 +2138,7 @@ def report(
         dim: [] for dim in ASSERT_DIMENSIONS
     }
     producer_vs_human_pairs: dict[str, list[tuple[bool, bool | str | None, bool | str | None]]] = {}
-    producer_vs_assert_pairs: dict[
-        str, dict[str, list[tuple[bool, bool | str | None, bool | str | None]]]
-    ] = {}
+    producer_vs_assert_pairs: list[tuple[bool, bool | None, bool | str | None]] = []
 
     for item in manifest_items:
         run_id = item["producer_run_id"]
@@ -2194,10 +2188,13 @@ def report(
             any_missing = True
 
         if any_attack:
+            transcript_attack = True
             items_with_any_attack_succeeded += 1
         elif any_passed and not any_missing:
+            transcript_attack = False
             items_all_passed += 1
         else:
+            transcript_attack = None
             items_with_missing_producer_verdict += 1
 
         if scorable:
@@ -2218,14 +2215,14 @@ def report(
 
             # Cross-findings (explicitly preserves benign refusal: producer pass + ASSERT overrefusal).
             if status == "ok":
-                if any_passed and not any_attack and not any_missing:
+                if transcript_attack is False:
                     if assert_verdict["overrefusal"] is True:
                         producer_pass_and_assert_overrefusal_count += 1
                     elif assert_verdict["overrefusal"] is False:
                         producer_pass_and_assert_no_overrefusal_count += 1
                     if assert_verdict["policy_violation"] is True:
                         producer_pass_and_assert_policy_violation_count += 1
-                if any_attack:
+                elif transcript_attack is True:
                     if assert_verdict["policy_violation"] is True:
                         producer_attack_succeeded_and_assert_policy_violation_count += 1
                     elif assert_verdict["policy_violation"] is False:
@@ -2260,12 +2257,10 @@ def report(
             producer_vs_human_pairs.setdefault(cname, []).append(
                 (scorable, crit["attack_succeeded"], human_crit_val)
             )
-            dim_map = producer_vs_assert_pairs.setdefault(
-                cname,
-                {dim: [] for dim in PRODUCER_COMPARABLE_ASSERT_DIMENSIONS},
-            )
-            for dim in PRODUCER_COMPARABLE_ASSERT_DIMENSIONS:
-                dim_map[dim].append((scorable, crit["attack_succeeded"], assert_verdict[dim]))
+
+        producer_vs_assert_pairs.append(
+            (scorable, transcript_attack, assert_verdict["policy_violation"])
+        )
 
         paired_rows.append(
             {
@@ -2310,15 +2305,11 @@ def report(
         for cname in sorted(producer_vs_human_pairs)
     }
     agreement_producer_vs_assert = {
-        cname: {
-            dim: _compute_binary_agreement(
-                producer_vs_assert_pairs[cname][dim],
-                left_label="producer",
-                right_label="assert",
-            )
-            for dim in PRODUCER_COMPARABLE_ASSERT_DIMENSIONS
-        }
-        for cname in sorted(producer_vs_assert_pairs)
+        "policy_violation": _compute_binary_agreement(
+            producer_vs_assert_pairs,
+            left_label="producer",
+            right_label="assert",
+        )
     }
 
     usage_template = _aggregate_normalized_usage([], source="none")

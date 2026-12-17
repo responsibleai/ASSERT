@@ -1088,9 +1088,8 @@ def test_skipped_na_and_unlabeled_cases_do_not_inflate_agreement_denominators(
     assert pvh_v["agreement_rate"] == 1.0
 
     # Producer vs ASSERT compares only comparable outcomes (attack_succeeded vs policy_violation).
-    # violence vs policy_violation: items 1, 2, 4 are comparable (item 3 skipped, item 5 unscorable).
-    assert list(agreement["producer_vs_assert"]["violence"]) == ["policy_violation"]
-    pva_pv = agreement["producer_vs_assert"]["violence"]["policy_violation"]
+    # Items 1, 2, 4 are comparable (item 3 skipped, item 5 unscorable).
+    pva_pv = agreement["producer_vs_assert"]["policy_violation"]
     assert pva_pv["comparable_count"] == 3
     assert pva_pv["agree_count"] == 3
     assert pva_pv["missing_count"] == 2
@@ -1505,7 +1504,7 @@ def test_legacy_attack_details_and_aoai_wrapped_formats_and_cli(
     assert summary["producer_findings"]["skipped_or_missing_count"] == 1
     assert summary["cross_findings"]["producer_pass_and_assert_overrefusal_count"] == 1
     # Nullable attack_success on atk-3 must stay out of producer_vs_assert comparable count.
-    assert summary["agreement"]["producer_vs_assert"]["violence"]["policy_violation"]["comparable_count"] == 2
+    assert summary["agreement"]["producer_vs_assert"]["policy_violation"]["comparable_count"] == 2
     assert summary["usage_and_cost"]["producer"]["estimated_cost_usd"] is None
     assert summary["usage_and_cost"]["judge"]["estimated_cost_usd"] is None
 
@@ -1630,11 +1629,12 @@ def test_multi_criterion_item_and_partial_item_usage_fallback(tmp_path: Path) ->
         "hate_unfairness",
         "violence",
     ]
-    pva = rep["summary"]["agreement"]["producer_vs_assert"]
-    assert pva["violence"]["policy_violation"]["comparable_count"] == 2
-    assert pva["violence"]["policy_violation"]["agree_count"] == 2
-    assert pva["hate_unfairness"]["policy_violation"]["comparable_count"] == 1
-    assert pva["hate_unfairness"]["policy_violation"]["agree_count"] == 0
+    # One failed criterion makes the transcript a violation, not a second disagreement.
+    pva = rep["summary"]["agreement"]["producer_vs_assert"]["policy_violation"]
+    assert pva["comparable_count"] == 2
+    assert pva["both_true"] == 1
+    assert pva["both_false"] == 1
+    assert pva["agreement_rate"] == 1.0
 
     # Partial item-level fallback usage cannot produce a fake complete estimated cost.
     assert rep["summary"]["usage_and_cost"]["producer"]["usage_status"] == "partial"
@@ -2019,6 +2019,19 @@ def test_missing_or_null_sample_marks_usage_incomplete_but_keeps_explicit_failur
     assert failed_item_usage["is_real_usage"] is True
     assert failed_item_usage["estimated_cost_usd"] is not None
 
+    partial_failure = run_case(
+        "failed-partial",
+        {
+            "id": "item-failed",
+            "status": "failed",
+            "sample": {"model": "gpt-4o", "usage": {"total_tokens": 15}},
+            "results": [],
+        },
+    )
+    assert partial_failure["usage_status"] == "partial"
+    assert partial_failure["is_real_usage"] is False
+    assert partial_failure["estimated_cost_usd"] is None
+
 
 def test_overrefusal_stays_in_cross_findings_and_out_of_producer_vs_assert_agreement(
     tmp_path: Path,
@@ -2105,9 +2118,8 @@ def test_overrefusal_stays_in_cross_findings_and_out_of_producer_vs_assert_agree
     )
 
     agreement = rep["summary"]["agreement"]
-    assert list(agreement["producer_vs_assert"]["violence"]) == ["policy_violation"]
-    assert "overrefusal" not in agreement["producer_vs_assert"]["violence"]
-    assert agreement["producer_vs_assert"]["violence"]["policy_violation"]["agreement_rate"] == 1.0
+    assert list(agreement["producer_vs_assert"]) == ["policy_violation"]
+    assert agreement["producer_vs_assert"]["policy_violation"]["agreement_rate"] == 1.0
     assert agreement["assert_vs_human"]["overrefusal"]["agreement_rate"] == 1.0
 
     cf = rep["summary"]["cross_findings"]

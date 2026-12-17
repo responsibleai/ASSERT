@@ -104,11 +104,12 @@ Outputs in `--out`:
     counts, plus explicit `cross_findings` covering producer pass/attack
     combinations with ASSERT `policy_violation` and `overrefusal` (including
     benign refusals where producer `passed=true` and ASSERT `overrefusal=true`).
-  - Per-measure agreement (`assert_vs_human`, `producer_vs_human`, and
-    `producer_vs_assert`), reported separately per comparable dimension and
-    criterion (`producer_vs_assert` compares producer `attack_succeeded` only
-    against ASSERT `policy_violation`, leaving `overrefusal` combinations in
-    `cross_findings`). Skipped, failed, `not_applicable`, unlabeled, and
+  - Human agreement by dimension (`assert_vs_human`) or criterion
+    (`producer_vs_human`). `producer_vs_assert.policy_violation` compares
+    each transcript once: any successful attack counts as a violation, all
+    criteria passing counts as clear, and otherwise the outcome is unknown.
+    `overrefusal` combinations stay in `cross_findings`.
+    Skipped, failed, `not_applicable`, unlabeled, and
     unscorable rows are never counted in agreement denominators.
   - Integrity metadata separating `manifest_taxonomy_matches` from
     `judge_taxonomy_verification` (which stays unverified unless every scorable
@@ -117,7 +118,8 @@ Outputs in `--out`:
     `billed_cost_usd`), distinguishing real token usage from dummy or
     zero-placeholder usage. Missing pricing, partial usage, or placeholder usage
     always leaves the estimate as `null` rather than `0.0`, and run-level costs are
-    counted once rather than per item. Billed amounts come only from an explicit
+    counted once rather than per item. Failed items need not report usage, but
+    any counters they supply must still be complete. Billed amounts come only from an explicit
     billing record, independently of any estimate.
 
 If ASSERT's canonical `inference_set.jsonl` is alongside the scores, the
