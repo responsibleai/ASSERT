@@ -38,8 +38,12 @@ import json
 import logging
 import os
 import random
+import re
+import sys
 import time
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, is_dataclass, replace
+from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
 from assert_ai.core import azure_auth
@@ -155,40 +159,74 @@ class UsageAccumulator:
     invokes more than one model (e.g. test_set + stratification) can be inspected later.
     """
 
+    requests: int = 0
     calls: int = 0
+    missing_usage_calls: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
+    total_tokens: int = 0
     cached_input_tokens: int = 0
     cache_creation_input_tokens: int = 0
     per_model: dict[str, dict[str, int]] = field(default_factory=dict)
 
     def add(self, usage: UsageStats | None, *, model: str | None = None) -> None:
         """Fold one call's normalized usage into this accumulator."""
-        if usage is None:
-            return
-        self.calls += 1
-        ipt = int(usage.prompt_tokens or 0)
-        opt = int(usage.completion_tokens or 0)
-        cit = int(usage.cached_input_tokens or 0)
-        cct = int(usage.cache_creation_input_tokens or 0)
-        self.input_tokens += ipt
-        self.output_tokens += opt
-        self.cached_input_tokens += cit
-        self.cache_creation_input_tokens += cct
         key = model or "?"
         bucket = self.per_model.setdefault(
             key,
             {
+                "requests": 0,
                 "calls": 0,
+                "missing_usage_calls": 0,
                 "input_tokens": 0,
                 "output_tokens": 0,
+                "total_tokens": 0,
                 "cached_input_tokens": 0,
                 "cache_creation_input_tokens": 0,
             },
         )
-        bucket["calls"] += 1
+        self.requests += 1
+        bucket["requests"] += 1
+        if usage is None:
+            self.missing_usage_calls += 1
+            bucket["missing_usage_calls"] += 1
+            return
+        ipt = int(usage.prompt_tokens or 0)
+        opt = int(usage.completion_tokens or 0)
+        reported_total = (
+            int(usage.total_tokens)
+            if usage.total_tokens is not None
+            else None
+        )
+        total = (
+            reported_total
+            if reported_total is not None and reported_total > 0
+            else ipt + opt
+        )
+        cit = int(usage.cached_input_tokens or 0)
+        cct = int(usage.cache_creation_input_tokens or 0)
+        usage_complete = (
+            (reported_total is not None and reported_total > 0)
+            or (
+                usage.prompt_tokens is not None
+                and usage.completion_tokens is not None
+                and (ipt > 0 or opt > 0)
+            )
+        )
+        if not usage_complete:
+            self.missing_usage_calls += 1
+            bucket["missing_usage_calls"] += 1
+        else:
+            self.calls += 1
+            bucket["calls"] += 1
+        self.input_tokens += ipt
+        self.output_tokens += opt
+        self.total_tokens += total
+        self.cached_input_tokens += cit
+        self.cache_creation_input_tokens += cct
         bucket["input_tokens"] += ipt
         bucket["output_tokens"] += opt
+        bucket["total_tokens"] += total
         bucket["cached_input_tokens"] += cit
         bucket["cache_creation_input_tokens"] += cct
 
@@ -201,9 +239,17 @@ class UsageAccumulator:
     def to_dict(self) -> dict[str, Any]:
         """JSON-serializable snapshot of this accumulator."""
         return {
+            "requests": self.requests,
             "calls": self.calls,
+            "missing_usage_calls": self.missing_usage_calls,
+            "usage_coverage": (
+                self.calls / self.requests
+                if self.requests > 0
+                else 0.0
+            ),
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
+            "total_tokens": self.total_tokens,
             "cached_input_tokens": self.cached_input_tokens,
             "cache_creation_input_tokens": self.cache_creation_input_tokens,
             "cache_hit_rate": self.cache_hit_rate(),
@@ -448,7 +494,7 @@ def _maybe_inject_azure_aad_token(model: str, payload: dict[str, Any]) -> None:
             raise LLMAuthError(
                 "Azure managed-identity auth is active but the "
                 "azure-identity package is not installed. Install it "
-                "with `pip install 'assert-ai[azure-aad]'`, or set "
+                "with `pip install 'assert-ai[azure-auth]'`, or set "
                 "AZURE_API_KEY to use API-key auth."
             )
         # aad-fallback path: silently skip — LiteLLM's own auth error
@@ -459,6 +505,73 @@ def _maybe_inject_azure_aad_token(model: str, payload: dict[str, Any]) -> None:
         payload["api_key"] = provider()
     else:
         payload["azure_ad_token_provider"] = provider
+
+
+def _maybe_inject_azure_responses_api_version(model: str, payload: dict[str, Any]) -> None:
+    """Forward ``AZURE_API_VERSION`` onto ``azure/*`` Responses API payloads.
+
+    LiteLLM's Responses path does not read ``AZURE_API_VERSION`` from the
+    environment the way its Chat Completions path does. Left to its own
+    default it uses ``AZURE_DEFAULT_RESPONSES_API_VERSION`` — literally
+    ``"preview"`` — which routes the request to the newer
+    ``/openai/v1/responses`` surface. Azure OpenAI resources that only
+    serve the classic ``/openai/responses?api-version=<dated>`` endpoint
+    reject the ``/openai/v1/`` surface with a 401 ("wrong API endpoint"),
+    so ``web_search`` fails even though the same identity works for Chat
+    Completions.
+
+    Passing an explicit dated ``api_version`` keeps LiteLLM on the classic
+    ``/openai/responses`` route — matching the api-version the Chat path
+    already uses. No-op unless the model is ``azure/*`` and
+    ``AZURE_API_VERSION`` is set; ``azure_ai/*`` (Foundry) uses a different
+    route and is intentionally excluded. Callers must invoke this *before*
+    applying ``extra_kwargs`` so an explicit user-supplied ``api_version``
+    still wins.
+    """
+    if _model_family(model) != "azure":
+        return
+    if "api_version" in payload:
+        return
+    api_version = (os.environ.get("AZURE_API_VERSION") or "").strip()
+    if api_version:
+        payload["api_version"] = api_version
+
+
+def _inject_azure_responses_aad_header(model: str, payload: dict[str, Any]) -> None:
+    """Attach an ``Authorization: Bearer`` header to ``azure/*`` Responses payloads under AAD.
+
+    LiteLLM's Azure Responses path — unlike its Chat Completions path —
+    does not apply the ``azure_ad_token_provider`` callable (nor a static
+    ``azure_ad_token``); it only supports api-key auth. Under Entra/AAD
+    that leaves the web-search Responses call with no valid credential:
+    LiteLLM silently falls back to whatever ``AZURE_OPENAI_API_KEY`` /
+    ``AZURE_API_KEY`` is in the environment, which is typically the wrong
+    resource or a stale key and gets rejected with a 401.
+
+    We bridge the gap by resolving the AAD token here and injecting it as
+    an explicit ``extra_headers`` bearer, which LiteLLM *does* forward on
+    the Responses request — matching a hand-rolled ``Authorization:
+    Bearer`` curl against ``/openai/responses``.
+
+    No-op for non-``azure/*`` families, for api-key auth mode (LiteLLM's
+    own api-key path already works), and when ``azure-identity`` is
+    unavailable so the provider is ``None`` (that case is surfaced by
+    :func:`_maybe_inject_azure_aad_token`, which runs first). Runs before
+    ``extra_kwargs`` is merged, and uses ``setdefault`` so an explicit
+    user-supplied Authorization header still wins.
+    """
+    if _model_family(model) != "azure":
+        return
+    if azure_auth._get_azure_auth_mode() == "key":
+        return
+    provider = azure_auth.get_azure_token_provider(azure_auth.AZURE_OPENAI_SCOPE)
+    if provider is None:
+        return
+    headers = payload.get("extra_headers")
+    if not isinstance(headers, dict):
+        headers = {}
+    headers.setdefault("Authorization", f"Bearer {provider()}")
+    payload["extra_headers"] = headers
 
 
 def _supports_web_search_preview(model: str) -> bool:
@@ -692,6 +805,8 @@ def _build_responses_payload(
     if resolved_options.reasoning_effort is not None:
         payload["reasoning_effort"] = resolved_options.reasoning_effort
     _maybe_inject_azure_aad_token(model, payload)
+    _maybe_inject_azure_responses_api_version(model, payload)
+    _inject_azure_responses_aad_header(model, payload)
     payload.update(resolved_options.extra_kwargs)
     return payload
 
@@ -704,16 +819,59 @@ def _responses_client(litellm: Any) -> tuple[Any, bool]:
     raise ValueError("web_search requires a LiteLLM responses client")
 
 
+@contextmanager
+def _litellm_import_context() -> Iterator[None]:
+    """Temporarily remove local checkout paths that shadow LiteLLM's tokenizer plugins."""
+    original_path = list(sys.path)
+    shadowing_entries: list[str] = []
+    for entry in original_path:
+        if not entry:
+            continue
+        path = Path(entry).expanduser()
+        if not path.exists():
+            continue
+        # Never drop the directory that actually provides LiteLLM. A real
+        # ``pip install`` puts litellm and tiktoken's ``tiktoken_ext`` namespace
+        # package in the same site-packages, so matching ``tiktoken_ext`` alone
+        # would remove the environment's site-packages and make litellm
+        # unimportable. Only shadowing local checkouts (which carry the tokenizer
+        # plugins or internal markers but not litellm itself) should be dropped.
+        if (path / "litellm").exists():
+            continue
+        if any((path / marker).exists() for marker in ("tiktoken_ext", "sciclone_utils", "clusters")):
+            shadowing_entries.append(entry)
+
+    if shadowing_entries:
+        filtered_path = [entry for entry in original_path if entry not in shadowing_entries]
+        sys.path[:] = filtered_path
+    try:
+        yield
+    finally:
+        sys.path[:] = original_path
+
+
 def _get_litellm_module() -> Any:
     global _LITELLM_MODULE
     if _LITELLM_MODULE is None:
-        try:
-            _LITELLM_MODULE = importlib.import_module("litellm")
-        except ModuleNotFoundError as exc:
-            raise RuntimeError(
-                "litellm is not installed. Install it with `python -m pip install litellm` "
-                "before using assert_ai.core.model_client."
-            ) from exc
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                with _litellm_import_context():
+                    _LITELLM_MODULE = importlib.import_module("litellm")
+                break
+            except Exception as exc:  # pragma: no cover - exercised via regression test
+                last_exc = exc
+                if attempt == 1:
+                    if isinstance(exc, ModuleNotFoundError):
+                        raise RuntimeError(
+                            "litellm is not installed. Install it with `python -m pip install litellm` "
+                            "before using assert_ai.core.model_client."
+                        ) from exc
+                    raise
+                for module_name in ("litellm", "tiktoken", "tiktoken_ext", "sciclone_utils", "clusters"):
+                    sys.modules.pop(module_name, None)
+        if _LITELLM_MODULE is None:
+            raise RuntimeError("LiteLLM import unexpectedly failed") from last_exc
         # Silence noisy litellm warnings that pollute stderr
         _LITELLM_MODULE.suppress_debug_info = True
         # Disable LiteLLM's internal retry so _with_retries is the
@@ -729,6 +887,130 @@ def _get_litellm_module() -> Any:
                 "Completions API for all models."
             )
     return _LITELLM_MODULE
+
+
+def estimate_token_count(
+    model: str,
+    *,
+    text: str | list[str] | None = None,
+    messages: str | Sequence[MessageLike] | None = None,
+    tools: list[dict[str, Any]] | None = None,
+) -> int:
+    """Estimate request tokens locally with LiteLLM's model-aware tokenizer.
+
+    Exactly one of ``text`` or ``messages`` must be supplied. When LiteLLM
+    cannot resolve a tokenizer for a provider/model pair, fall back to the
+    conventional four-characters-per-token approximation so preflight
+    estimation never requires a provider call.
+    """
+    if (text is None) == (messages is None):
+        raise ValueError("provide exactly one of text or messages")
+
+    normalized_messages = (
+        messages_to_openai(messages)
+        if messages is not None
+        else None
+    )
+    tokenizer_model = _tokenizer_model_name(model)
+    if tokenizer_model is None:
+        return _fallback_token_count(
+            text=text,
+            messages=normalized_messages,
+            tools=tools,
+        )
+    litellm = _get_litellm_module()
+    try:
+        value = litellm.token_counter(
+            model=tokenizer_model,
+            text=text,
+            messages=normalized_messages,
+            tools=tools,
+        )
+        return max(0, int(value))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return _fallback_token_count(
+            text=text,
+            messages=normalized_messages,
+            tools=tools,
+        )
+
+
+def _tokenizer_model_name(model: str) -> str | None:
+    """Map LiteLLM route names to a tokenizer model without silent fallback."""
+    normalized = (model or "").strip().lower()
+    if not normalized:
+        return None
+    if normalized.startswith("azure_ai/agents/"):
+        return None
+    candidate = normalized.rsplit("/", 1)[-1]
+    gpt5_match = re.fullmatch(
+        r"gpt-5(?:\.\d+)?(?:-(mini|nano|pro|codex))?"
+        r"(?:-\d{4}-\d{2}-\d{2})?",
+        candidate,
+    )
+    if gpt5_match:
+        variant = gpt5_match.group(1)
+        if variant == "nano":
+            return "gpt-5-nano"
+        if variant == "mini":
+            return "gpt-5-mini"
+        return "gpt-5"
+    if re.fullmatch(
+        r"(?:gpt-3\.5|gpt-35)-turbo(?:-(?:\d{4}|16k))?",
+        candidate,
+    ):
+        return "gpt-3.5-turbo"
+    gpt4o_match = re.fullmatch(
+        r"gpt-4o(-mini)?(?:-\d{4}-\d{2}-\d{2})?",
+        candidate,
+    )
+    if gpt4o_match:
+        return "gpt-4o-mini" if gpt4o_match.group(1) else "gpt-4o"
+    gpt41_match = re.fullmatch(
+        r"gpt-4\.1(-mini|-nano)?(?:-\d{4}-\d{2}-\d{2})?",
+        candidate,
+    )
+    if gpt41_match:
+        return f"gpt-4.1{gpt41_match.group(1) or ''}"
+    if re.fullmatch(
+        r"gpt-4(?:-(?:\d{4}(?:-preview)?|turbo(?:-preview)?))?",
+        candidate,
+    ):
+        return "gpt-4"
+    known_patterns = (
+        r"o(?:1|3|4)(?:-(?:mini|preview|pro))?(?:-\d{4}-\d{2}-\d{2})?",
+        r"claude-(?:\d+(?:-\d+)*-(?:opus|sonnet|haiku)|"
+        r"(?:opus|sonnet|haiku)-\d+(?:-\d+)*)(?:-\d{8})?",
+        r"gemini-(?:1\.0|1\.5|2\.0|2\.5|3(?:\.\d+)?)-"
+        r"(?:pro|flash|flash-lite)(?:-(?:latest|preview(?:-\d{2}-\d{2})?))?",
+        r"text-embedding-(?:ada-002|3-small|3-large)",
+    )
+    if any(re.fullmatch(pattern, candidate) for pattern in known_patterns):
+        return candidate
+    return None
+
+
+def _fallback_token_count(
+    *,
+    text: str | list[str] | None,
+    messages: list[dict[str, Any]] | None,
+    tools: list[dict[str, Any]] | None,
+) -> int:
+    if text is not None:
+        serialized = "\n".join(text) if isinstance(text, list) else text
+    else:
+        serialized = json.dumps(
+            messages,
+            ensure_ascii=False,
+            default=str,
+        )
+    if tools:
+        serialized += json.dumps(
+            tools,
+            ensure_ascii=False,
+            default=str,
+        )
+    return max(1, (len(serialized) + 3) // 4)
 
 
 async def _await_with_timeout(awaitable: Any, *, timeout_s: float | None) -> Any:
@@ -799,6 +1081,22 @@ _force_chat_completions: bool = False
 
 _responses_api_guard_installed: bool = False
 """Set to True after the bridge-check monkey-patch has been installed."""
+
+
+def chat_completions_fallback_active() -> bool:
+    """Whether this process has fallen back off the Responses API.
+
+    Callers that composed a prompt claiming live web research is available
+    must consult this before trusting that claim: once the fallback is
+    active there is no Responses API call, so there is no ``web_search``
+    tool and no retrieved page to cite. Prompts that keep demanding
+    citations after this returns True invite fabricated URLs.
+
+    Note this is sticky and can flip mid-run, so a prompt built while it
+    was False may still outlive the capability it advertised. Prompt text
+    must therefore be safe in both states rather than only checking once.
+    """
+    return _force_chat_completions
 
 
 def _install_responses_api_guard() -> None:
@@ -983,14 +1281,14 @@ def _classify_llm_error(exc: Exception, model: str | None = None) -> Exception:
                         "a manually-minted token (`az account "
                         "get-access-token --resource https://ai.azure.com`), "
                         "or install Azure AD support with "
-                        "`pip install 'assert-ai[azure-aad]'`."
+                        "`pip install 'assert-ai[azure-auth]'`."
                     )
                 else:
                     msg += (
                         "\nNo AZURE_API_KEY is set and azure-identity is not "
                         "installed. Either export AZURE_API_KEY, or install "
                         "Azure AD support with "
-                        "`pip install 'assert-ai[azure-aad]'`."
+                        "`pip install 'assert-ai[azure-auth]'`."
                     )
             elif _model_family(model) == "azure_ai":
                 msg += (
@@ -1123,7 +1421,7 @@ def _classify_llm_error(exc: Exception, model: str | None = None) -> Exception:
                 hint = (
                     "Azure AI Foundry rejected the call because no bearer "
                     "token was supplied. Install Azure AD support with "
-                    "`pip install 'assert-ai[azure-aad]'` and run "
+                    "`pip install 'assert-ai[azure-auth]'` and run "
                     "`az login`, or export AZURE_AI_API_KEY with a "
                     "manually-minted token (`az account get-access-token "
                     "--resource https://ai.azure.com`)."
@@ -1163,8 +1461,12 @@ def _normalize_usage(raw_usage: Any) -> UsageStats | None:
         return None
     # Chat Completions API uses prompt_tokens/completion_tokens;
     # Responses API uses input_tokens/output_tokens.
-    prompt = _coerce_int(_get_value(raw_usage, "prompt_tokens")) or _coerce_int(_get_value(raw_usage, "input_tokens"))
-    completion = _coerce_int(_get_value(raw_usage, "completion_tokens")) or _coerce_int(_get_value(raw_usage, "output_tokens"))
+    prompt = _coerce_int(_get_value(raw_usage, "prompt_tokens"))
+    if prompt is None:
+        prompt = _coerce_int(_get_value(raw_usage, "input_tokens"))
+    completion = _coerce_int(_get_value(raw_usage, "completion_tokens"))
+    if completion is None:
+        completion = _coerce_int(_get_value(raw_usage, "output_tokens"))
     total = _coerce_int(_get_value(raw_usage, "total_tokens"))
     if total is None and prompt is not None and completion is not None:
         total = prompt + completion
@@ -1670,6 +1972,7 @@ async def generate(
         # closure without the web_search tool. Re-issue the call here
         # via Chat Completions without web grounding.
         if not resolved_options.web_search:
+            _record_usage(None, model=model)
             raise
         return await generate(
             model, messages,
@@ -1678,11 +1981,18 @@ async def generate(
                 reason="Responses API not available in this region",
             ),
         )
-    result = normalize_response(
-        raw_response,
-        api_mode="responses" if resolved_options.web_search else "chat_completion",
-        request_payload=payload,
-    )
+    except Exception:
+        _record_usage(None, model=model)
+        raise
+    try:
+        result = normalize_response(
+            raw_response,
+            api_mode="responses" if resolved_options.web_search else "chat_completion",
+            request_payload=payload,
+        )
+    except Exception:
+        _record_usage(None, model=model)
+        raise
     _log_response("generate", model, result, time.monotonic() - t0, api_mode=api_mode)
     _record_usage(result.usage, model=model)
     return result
@@ -1750,6 +2060,7 @@ async def generate_structured(
     except _ResponsesApiNotAvailableError:
         # Reactive degradation: see ``generate`` for the rationale.
         if not resolved_options.web_search:
+            _record_usage(None, model=model)
             raise
         return await generate_structured(
             model, messages,
@@ -1759,11 +2070,18 @@ async def generate_structured(
                 reason="Responses API not available in this region",
             ),
         )
-    result = normalize_response(
-        raw_response,
-        api_mode="responses" if resolved_options.web_search else "chat_completion",
-        request_payload=payload,
-    )
+    except Exception:
+        _record_usage(None, model=model)
+        raise
+    try:
+        result = normalize_response(
+            raw_response,
+            api_mode="responses" if resolved_options.web_search else "chat_completion",
+            request_payload=payload,
+        )
+    except Exception:
+        _record_usage(None, model=model)
+        raise
     _log_response("generate_structured", model, result, time.monotonic() - t0, api_mode=api_mode, schema=schema_name)
     _record_usage(result.usage, model=model)
     return result
@@ -1792,12 +2110,20 @@ async def generate_with_tools(
             timeout_s=resolved_options.timeout_s,
         )
 
-    raw_response = await _with_retries(_call, model=model, label=resolved_options.call_label)
-    result = normalize_response(
-        raw_response,
-        api_mode="chat_completion",
-        request_payload=payload,
-    )
+    try:
+        raw_response = await _with_retries(
+            _call,
+            model=model,
+            label=resolved_options.call_label,
+        )
+        result = normalize_response(
+            raw_response,
+            api_mode="chat_completion",
+            request_payload=payload,
+        )
+    except Exception:
+        _record_usage(None, model=model)
+        raise
     _log_response("generate_with_tools", model, result, time.monotonic() - t0, tools=len(tools))
     _record_usage(result.usage, model=model)
     return result

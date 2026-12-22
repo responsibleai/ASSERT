@@ -58,6 +58,130 @@ class ModelClientTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.request_payload["model"], "openai/gpt-5-mini")
         self.assertEqual(response.request_payload["messages"], [{"role": "user", "content": "say hi"}])
 
+    def test_estimate_token_count_uses_model_aware_tokenizer(self) -> None:
+        captured: dict[str, object] = {}
+
+        def token_counter(**kwargs):
+            captured.update(kwargs)
+            return 37
+
+        fake_litellm = SimpleNamespace(token_counter=token_counter)
+        with patch.object(
+            model_client,
+            "_get_litellm_module",
+            return_value=fake_litellm,
+        ):
+            count = model_client.estimate_token_count(
+                "openai/gpt-5-mini",
+                messages=[model_client.Message(role="user", content="hello")],
+            )
+
+        self.assertEqual(count, 37)
+        self.assertEqual(captured["model"], "gpt-5-mini")
+        self.assertEqual(
+            captured["messages"],
+            [{"role": "user", "content": "hello"}],
+        )
+
+    def test_estimate_token_count_normalizes_versioned_azure_model(self) -> None:
+        captured: dict[str, object] = {}
+
+        def token_counter(**kwargs):
+            captured.update(kwargs)
+            return 11
+
+        fake_litellm = SimpleNamespace(token_counter=token_counter)
+        with patch.object(
+            model_client,
+            "_get_litellm_module",
+            return_value=fake_litellm,
+        ):
+            count = model_client.estimate_token_count(
+                "azure/gpt-5.4-mini",
+                text="hello",
+            )
+
+        self.assertEqual(count, 11)
+        self.assertEqual(captured["model"], "gpt-5-mini")
+
+    def test_estimate_token_count_normalizes_dated_gpt5_snapshot(self) -> None:
+        captured: dict[str, object] = {}
+
+        def token_counter(**kwargs):
+            captured.update(kwargs)
+            return 9
+
+        fake_litellm = SimpleNamespace(token_counter=token_counter)
+        with patch.object(
+            model_client,
+            "_get_litellm_module",
+            return_value=fake_litellm,
+        ):
+            count = model_client.estimate_token_count(
+                "azure/gpt-5-mini-2025-08-07",
+                text="hello",
+            )
+
+        self.assertEqual(count, 9)
+        self.assertEqual(captured["model"], "gpt-5-mini")
+
+    def test_estimate_token_count_normalizes_legacy_openai_snapshots(self) -> None:
+        routed_models: list[str] = []
+
+        def token_counter(**kwargs):
+            routed_models.append(kwargs["model"])
+            return 9
+
+        fake_litellm = SimpleNamespace(token_counter=token_counter)
+        with patch.object(
+            model_client,
+            "_get_litellm_module",
+            return_value=fake_litellm,
+        ):
+            model_client.estimate_token_count(
+                "openai/gpt-4-0125-preview",
+                text="hello",
+            )
+            model_client.estimate_token_count(
+                "openai/gpt-3.5-turbo-0125",
+                text="hello",
+            )
+            model_client.estimate_token_count(
+                "azure/gpt-35-turbo",
+                text="hello",
+            )
+
+        self.assertEqual(
+            routed_models,
+            ["gpt-4", "gpt-3.5-turbo", "gpt-3.5-turbo"],
+        )
+
+    def test_estimate_token_count_falls_back_to_character_ratio(self) -> None:
+        with patch.object(
+            model_client,
+            "_get_litellm_module",
+            side_effect=AssertionError("unknown aliases should not reach LiteLLM"),
+        ):
+            count = model_client.estimate_token_count(
+                "custom/provider-model",
+                text="abcdefgh",
+            )
+
+        self.assertEqual(count, 2)
+
+    def test_estimate_token_count_rejects_gpt_like_deployment_alias(self) -> None:
+        with patch.object(
+            model_client,
+            "_get_litellm_module",
+            side_effect=AssertionError("deployment aliases should use fallback"),
+        ):
+            count = model_client.estimate_token_count(
+                "azure/gpt-prod",
+                text="abcdefgh",
+            )
+
+        self.assertEqual(count, 2)
+
     async def test_generate_structured_adds_json_schema_response_format(self) -> None:
         captured: dict[str, object] = {}
 
@@ -304,6 +428,19 @@ class NormalizeUsageTest(unittest.TestCase):
         assert usage is not None
         self.assertEqual(usage.cached_input_tokens, 2048)
 
+    def test_preserves_explicit_zero_token_fields(self) -> None:
+        usage = model_client._normalize_usage(
+            {
+                "prompt_tokens": 100,
+                "completion_tokens": 0,
+            }
+        )
+
+        assert usage is not None
+        self.assertEqual(usage.prompt_tokens, 100)
+        self.assertEqual(usage.completion_tokens, 0)
+        self.assertEqual(usage.total_tokens, 100)
+
     def test_extracts_anthropic_cache_tokens(self) -> None:
         # Anthropic surfaces both read and creation counts at the top level.
         usage = model_client._normalize_usage({
@@ -392,21 +529,67 @@ class UsageAccumulatorTest(unittest.TestCase):
             ),
             model="azure/gpt-5.4-mini",
         )
+        self.assertEqual(acc.requests, 2)
         self.assertEqual(acc.calls, 2)
         self.assertEqual(acc.input_tokens, 300)
         self.assertEqual(acc.output_tokens, 130)
+        self.assertEqual(acc.total_tokens, 430)
         self.assertEqual(acc.cached_input_tokens, 100)
         self.assertAlmostEqual(acc.cache_hit_rate(), 100 / 300)
         per_model = acc.per_model["azure/gpt-5.4-mini"]
         self.assertEqual(per_model["calls"], 2)
         self.assertEqual(per_model["input_tokens"], 300)
+        self.assertEqual(per_model["total_tokens"], 430)
         self.assertEqual(per_model["cached_input_tokens"], 100)
 
     def test_add_handles_none_usage_silently(self) -> None:
         acc = model_client.UsageAccumulator()
         acc.add(None, model="azure/gpt-5.4-mini")
+        self.assertEqual(acc.requests, 1)
         self.assertEqual(acc.calls, 0)
+        self.assertEqual(acc.missing_usage_calls, 1)
         self.assertEqual(acc.input_tokens, 0)
+        payload = acc.to_dict()
+        self.assertEqual(payload["usage_coverage"], 0.0)
+        self.assertEqual(
+            payload["per_model"]["azure/gpt-5.4-mini"]["requests"],
+            1,
+        )
+
+    def test_add_uses_total_only_usage_payload(self) -> None:
+        acc = model_client.UsageAccumulator()
+        acc.add(
+            model_client.UsageStats(total_tokens=123),
+            model="custom/model",
+        )
+
+        self.assertEqual(acc.requests, 1)
+        self.assertEqual(acc.calls, 1)
+        self.assertEqual(acc.total_tokens, 123)
+        self.assertEqual(acc.input_tokens, 0)
+        self.assertEqual(acc.output_tokens, 0)
+        self.assertEqual(acc.missing_usage_calls, 0)
+
+    def test_add_treats_empty_usage_payload_as_missing(self) -> None:
+        acc = model_client.UsageAccumulator()
+        acc.add(model_client.UsageStats(), model="custom/model")
+
+        self.assertEqual(acc.requests, 1)
+        self.assertEqual(acc.calls, 0)
+        self.assertEqual(acc.missing_usage_calls, 1)
+
+    def test_add_tracks_one_sided_usage_as_incomplete(self) -> None:
+        acc = model_client.UsageAccumulator()
+        acc.add(
+            model_client.UsageStats(prompt_tokens=100),
+            model="custom/model",
+        )
+
+        self.assertEqual(acc.requests, 1)
+        self.assertEqual(acc.calls, 0)
+        self.assertEqual(acc.missing_usage_calls, 1)
+        self.assertEqual(acc.input_tokens, 100)
+        self.assertEqual(acc.total_tokens, 100)
 
     def test_cache_hit_rate_is_zero_when_no_input_tokens(self) -> None:
         acc = model_client.UsageAccumulator()
@@ -465,6 +648,54 @@ class TrackUsageTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(usage.output_tokens, 3 * 32)
         self.assertEqual(usage.cached_input_tokens, 3 * 512)
         self.assertIn("azure/gpt-5.4-mini", usage.per_model)
+
+    async def test_track_usage_records_terminal_request_failure(self) -> None:
+        async def fail_request(*_args, **_kwargs):
+            raise model_client.LLMInputError("refused")
+
+        with (
+            patch.object(
+                model_client,
+                "_get_litellm_module",
+                return_value=SimpleNamespace(),
+            ),
+            patch.object(model_client, "_with_retries", new=fail_request),
+            model_client.track_usage() as usage,
+        ):
+            with self.assertRaises(model_client.LLMInputError):
+                await model_client.generate(
+                    "openai/gpt-5-mini",
+                    "hello",
+                )
+
+        self.assertEqual(usage.requests, 1)
+        self.assertEqual(usage.calls, 0)
+        self.assertEqual(usage.missing_usage_calls, 1)
+
+    async def test_track_usage_records_chat_responses_marker_failure(self) -> None:
+        async def fail_request(*_args, **_kwargs):
+            raise model_client._ResponsesApiNotAvailableError("unsupported")
+
+        with (
+            patch.object(
+                model_client,
+                "_get_litellm_module",
+                return_value=SimpleNamespace(),
+            ),
+            patch.object(model_client, "_with_retries", new=fail_request),
+            model_client.track_usage() as usage,
+        ):
+            with self.assertRaises(
+                model_client._ResponsesApiNotAvailableError
+            ):
+                await model_client.generate(
+                    "openai/gpt-5-mini",
+                    "hello",
+                )
+
+        self.assertEqual(usage.requests, 1)
+        self.assertEqual(usage.calls, 0)
+        self.assertEqual(usage.missing_usage_calls, 1)
 
     async def test_record_usage_outside_scope_is_a_noop(self) -> None:
         # Should not raise even when no accumulator is active.
@@ -772,6 +1003,7 @@ class WebSearchFallbackDegradationTest(unittest.IsolatedAsyncioTestCase):
         }
 
         with patch.object(model_client, "_get_litellm_module", return_value=fake_litellm), \
+                patch.object(model_client.azure_auth, "get_azure_token_provider", return_value=lambda: "test-token"), \
                 self.assertLogs(model_client.log, level="WARNING") as cm:
             response = await model_client.generate_structured(
                 "azure/gpt-5.4",
@@ -909,6 +1141,132 @@ class NormalizeAzureApiBaseTest(unittest.TestCase):
         os.environ.pop("AZURE_API_BASE", None)
         model_client._normalize_azure_api_base()
         self.assertNotIn("AZURE_API_BASE", os.environ)
+
+
+class AzureResponsesApiVersionInjectionTest(unittest.TestCase):
+    """``_maybe_inject_azure_responses_api_version`` forwards
+    ``AZURE_API_VERSION`` onto ``azure/*`` Responses payloads so LiteLLM
+    keeps the classic ``/openai/responses`` route instead of defaulting to
+    the ``/openai/v1/`` surface (which some Azure OpenAI resources reject
+    with a 401). It must be a no-op for non-Azure and ``azure_ai/*``
+    families, and never override an explicit ``api_version``.
+    """
+
+    def _inject(self, model: str, env_value: str | None, payload=None) -> dict:
+        payload = {} if payload is None else payload
+        # patch.dict snapshots os.environ and restores it on exit, so
+        # mutations inside the block (set or pop) never leak.
+        with patch.dict("os.environ", {}, clear=False):
+            if env_value is None:
+                os.environ.pop("AZURE_API_VERSION", None)
+            else:
+                os.environ["AZURE_API_VERSION"] = env_value
+            model_client._maybe_inject_azure_responses_api_version(model, payload)
+        return payload
+
+    def test_azure_model_with_env_gets_api_version(self) -> None:
+        payload = self._inject("azure/gpt-5.5", "2025-04-01-preview")
+        self.assertEqual(payload.get("api_version"), "2025-04-01-preview")
+
+    def test_azure_model_without_env_is_noop(self) -> None:
+        payload = self._inject("azure/gpt-5.5", None)
+        self.assertNotIn("api_version", payload)
+
+    def test_blank_env_is_noop(self) -> None:
+        payload = self._inject("azure/gpt-5.5", "   ")
+        self.assertNotIn("api_version", payload)
+
+    def test_non_azure_model_is_noop(self) -> None:
+        payload = self._inject("openai/gpt-5.5", "2025-04-01-preview")
+        self.assertNotIn("api_version", payload)
+
+    def test_azure_ai_foundry_model_is_noop(self) -> None:
+        # Foundry (azure_ai/*) uses a different route; the Responses
+        # api-version fix must not touch it.
+        payload = self._inject("azure_ai/agents/asst_x", "2025-04-01-preview")
+        self.assertNotIn("api_version", payload)
+
+    def test_existing_api_version_not_overwritten(self) -> None:
+        payload = self._inject(
+            "azure/gpt-5.5", "2025-04-01-preview", payload={"api_version": "2099-01-01"}
+        )
+        self.assertEqual(payload.get("api_version"), "2099-01-01")
+
+    def test_build_responses_payload_wires_injection(self) -> None:
+        # End-to-end through the payload builder. AAD injection is stubbed
+        # so the test stays hermetic (no credential/provider resolution).
+        with patch.object(model_client, "_maybe_inject_azure_aad_token", lambda *a, **k: None), \
+             patch.object(model_client, "_inject_azure_responses_aad_header", lambda *a, **k: None), \
+             patch.dict("os.environ", {"AZURE_API_VERSION": "2025-04-01-preview"}, clear=False):
+            payload = model_client._build_responses_payload("azure/gpt-5.5", "hi", None)
+        self.assertEqual(payload.get("api_version"), "2025-04-01-preview")
+
+    def test_build_responses_payload_extra_kwargs_override_wins(self) -> None:
+        # extra_kwargs is merged after the helper runs, so an explicit
+        # user-supplied api_version must take precedence.
+        opts = model_client.GenerateOptions(extra_kwargs={"api_version": "2024-05-01-preview"})
+        with patch.object(model_client, "_maybe_inject_azure_aad_token", lambda *a, **k: None), \
+             patch.object(model_client, "_inject_azure_responses_aad_header", lambda *a, **k: None), \
+             patch.dict("os.environ", {"AZURE_API_VERSION": "2025-04-01-preview"}, clear=False):
+            payload = model_client._build_responses_payload("azure/gpt-5.5", "hi", opts)
+        self.assertEqual(payload.get("api_version"), "2024-05-01-preview")
+
+
+class AzureResponsesAadHeaderInjectionTest(unittest.TestCase):
+    """``_inject_azure_responses_aad_header`` bridges LiteLLM's missing AAD
+    support on the Azure Responses path by injecting an
+    ``Authorization: Bearer`` header for ``azure/*`` calls under AAD. It
+    must be a no-op for api-key mode, non-Azure families, and when the
+    token provider is unavailable, and must never clobber an explicit
+    Authorization header.
+    """
+
+    def _inject(self, model: str, *, mode: object, provider: object, payload=None) -> dict:
+        payload = {} if payload is None else payload
+        with patch.object(model_client.azure_auth, "_AZURE_AUTH_MODE", mode), \
+             patch.object(model_client.azure_auth, "get_azure_token_provider", return_value=provider):
+            model_client._inject_azure_responses_aad_header(model, payload)
+        return payload
+
+    def test_azure_aad_injects_bearer(self) -> None:
+        payload = self._inject("azure/gpt-5.4-mini", mode="aad", provider=lambda: "TOK")
+        self.assertEqual(payload.get("extra_headers", {}).get("Authorization"), "Bearer TOK")
+
+    def test_azure_aad_fallback_injects_bearer(self) -> None:
+        payload = self._inject("azure/gpt-5.4-mini", mode="aad-fallback", provider=lambda: "TOK")
+        self.assertEqual(payload.get("extra_headers", {}).get("Authorization"), "Bearer TOK")
+
+    def test_key_mode_is_noop(self) -> None:
+        # LiteLLM's own api-key path works in key mode; don't override it.
+        payload = self._inject("azure/gpt-5.4-mini", mode="key", provider=lambda: "TOK")
+        self.assertNotIn("extra_headers", payload)
+
+    def test_non_azure_model_is_noop(self) -> None:
+        payload = self._inject("openai/gpt-5.4-mini", mode="aad", provider=lambda: "TOK")
+        self.assertNotIn("extra_headers", payload)
+
+    def test_missing_provider_is_noop(self) -> None:
+        payload = self._inject("azure/gpt-5.4-mini", mode="aad", provider=None)
+        self.assertNotIn("extra_headers", payload)
+
+    def test_existing_authorization_not_overwritten(self) -> None:
+        payload = self._inject(
+            "azure/gpt-5.4-mini", mode="aad", provider=lambda: "TOK",
+            payload={"extra_headers": {"Authorization": "Bearer PREEXISTING"}},
+        )
+        self.assertEqual(payload["extra_headers"]["Authorization"], "Bearer PREEXISTING")
+
+    def test_build_responses_payload_wires_bearer_and_api_version(self) -> None:
+        # End-to-end: the Responses payload builder must both forward the
+        # api-version (classic route) and attach the AAD bearer header.
+        opts = model_client.GenerateOptions(web_search=True)
+        with patch.object(model_client, "_maybe_inject_azure_aad_token", lambda *a, **k: None), \
+             patch.object(model_client.azure_auth, "_AZURE_AUTH_MODE", "aad"), \
+             patch.object(model_client.azure_auth, "get_azure_token_provider", return_value=lambda: "TOK"), \
+             patch.dict("os.environ", {"AZURE_API_VERSION": "2025-04-01-preview"}, clear=False):
+            payload = model_client._build_responses_payload("azure/gpt-5.4-mini", "hi", opts)
+        self.assertEqual(payload["extra_headers"]["Authorization"], "Bearer TOK")
+        self.assertEqual(payload.get("api_version"), "2025-04-01-preview")
 
 
 class ResponsesApiGuardForwardingTest(unittest.TestCase):
@@ -1186,7 +1544,7 @@ class AzureAadTokenInjectionTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(model_client.LLMAuthError) as ctx:
                 await model_client.generate("azure/gpt-4o-mini", "hi")
         self.assertIn("azure-identity", str(ctx.exception))
-        self.assertIn("assert-ai[azure-aad]", str(ctx.exception))
+        self.assertIn("assert-ai[azure-auth]", str(ctx.exception))
 
     # Row 6b: aad-fallback + azure/* + missing dep → silent skip (no inject, no raise)
     async def test_aad_fallback_missing_dep_silently_skips_injection(self) -> None:
@@ -1277,7 +1635,7 @@ class AzureAadTokenInjectionTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(model_client.LLMAuthError) as ctx:
                 await model_client.generate("azure_ai/agents/asst_xxx", "hi")
         self.assertIn("azure-identity", str(ctx.exception))
-        self.assertIn("assert-ai[azure-aad]", str(ctx.exception))
+        self.assertIn("assert-ai[azure-auth]", str(ctx.exception))
 
     async def test_aad_fallback_azure_ai_agent_missing_dep_silently_skips(self) -> None:
         captured = await self._run_chat(
@@ -1428,7 +1786,7 @@ class ClassifyLlmErrorAadHintTest(unittest.TestCase):
              patch.object(model_client.azure_auth, "_AZURE_OPENAI_AAD_DEP_MISSING", True):
             wrapped = model_client._classify_llm_error(exc, model="azure/gpt-5.4-mini")
         self.assertIsInstance(wrapped, model_client.LLMAuthError)
-        self.assertIn("assert-ai[azure-aad]", str(wrapped))
+        self.assertIn("assert-ai[azure-auth]", str(wrapped))
         # The RBAC hint must not appear in this branch — it would be misleading.
         self.assertNotIn("Cognitive Services OpenAI User", str(wrapped))
 
@@ -1450,7 +1808,7 @@ class ClassifyLlmErrorAadHintTest(unittest.TestCase):
                 exc, model="azure_ai/agents/asst_xxx"
             )
         self.assertIsInstance(wrapped, model_client.LLMAuthError)
-        self.assertIn("assert-ai[azure-aad]", str(wrapped))
+        self.assertIn("assert-ai[azure-auth]", str(wrapped))
         self.assertIn("AZURE_AI_API_KEY", str(wrapped))
         # The Azure OpenAI env var must not appear: it would send the
         # user to the wrong resource's key.
@@ -1473,7 +1831,7 @@ class ClassifyLlmErrorAadHintTest(unittest.TestCase):
         # Neither the RBAC hint nor the install hint should appear on a
         # non-Azure call.
         self.assertNotIn("Cognitive Services OpenAI User", str(wrapped))
-        self.assertNotIn("assert-ai[azure-aad]", str(wrapped))
+        self.assertNotIn("assert-ai[azure-auth]", str(wrapped))
         self.assertNotIn("Azure AD auth is active", str(wrapped))
 
     def test_auth_error_omits_azure_hints_when_model_not_supplied(self) -> None:
@@ -1488,7 +1846,7 @@ class ClassifyLlmErrorAadHintTest(unittest.TestCase):
             wrapped = model_client._classify_llm_error(exc)
         self.assertIsInstance(wrapped, model_client.LLMAuthError)
         self.assertNotIn("Cognitive Services OpenAI User", str(wrapped))
-        self.assertNotIn("assert-ai[azure-aad]", str(wrapped))
+        self.assertNotIn("assert-ai[azure-auth]", str(wrapped))
 
     # ── azure_ai/* (Azure AI Foundry) hints ────────────────────────
 
@@ -1524,7 +1882,7 @@ class ClassifyLlmErrorAadHintTest(unittest.TestCase):
                 exc, model="azure_ai/agents/asst_xxx"
             )
         self.assertIsInstance(wrapped, model_client.LLMAuthError)
-        self.assertIn("assert-ai[azure-aad]", str(wrapped))
+        self.assertIn("assert-ai[azure-auth]", str(wrapped))
         self.assertIn("az login", str(wrapped))
         self.assertIn("AZURE_AI_API_KEY", str(wrapped))
 
