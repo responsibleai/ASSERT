@@ -7,10 +7,10 @@
 #
 # Phased rollout
 # --------------
-# Phase 1 (this PR): `continue-on-error: true` on the gate job so we can
-# observe noise + tune MDEs without blocking PRs. Flip to required after
-# 10 PRs / 2 weeks at <5% noisy WARN/BLOCK rate.
-# Phase 2 (engineer follow-up): drop `continue-on-error`.
+# Phase 1: advisory while trigger coverage, repeatability, statistical power,
+# false-positive rate, and runtime/cost are calibrated. Promote only after
+# reviewing that evidence; a fixed PR count is not sufficient.
+# Phase 2: engineer follow-up after the calibration criteria are met.
 #
 # Sample sizes via PR labels:
 #   test_set:20    — default PR smoke run
@@ -19,8 +19,8 @@
 #   test_set:200   — pre-release
 #   test_set:500   — nightly / calibration
 #
-# PR runs are limited to the regression harness, fixtures, focused tests, and
-# this workflow. Scheduled/manual runs provide the broader sentinel.
+# PR runs cover core ASSERT sources and the regression harness. Scheduled and
+# manual runs remain the broader sentinel.
 
 name: Science Regression Gate
 
@@ -28,11 +28,13 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, labeled]
     paths:
+      - 'assert_ai/**'
+      - 'prompts/**'
       - 'scripts/regression_*.py'
       - 'tests/regression/**'
       - 'tests/test_regression_*.py'
-      - 'examples/travel_planner_langgraph/**'
       - 'pyproject.toml'
+      - 'uv.lock'
       - '.github/workflows/science.yml'
   schedule:
     # Daily regression sentinel on main. 12:00 UTC is before the US workday.
