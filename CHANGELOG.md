@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Breaking:** the optional `phoenix` extra now requires Phoenix 19.17.0 or later within the existing `<19.18.0` compatibility range. Phoenix 15's pinned Strawberry version cannot import with GraphQL Core 3.3; Phoenix 19.17 supports both GraphQL Core 3.2 and 3.3. Upgrade with `python -m pip install --upgrade "assert-ai[phoenix]"`; ASSERT no longer caps GraphQL Core globally. Compatibility CI covers both GraphQL Core versions with minimum and current allowed Phoenix/client dependencies.
+- `judge-traces` now runs the configured judge against imported OTLP conversations and
+  writes standard run/viewer artifacts without invoking the target. It requires an
+  existing taxonomy and judge credentials; use `--parse-only` for the previous
+  conversion-only behavior without model calls. Incomplete evaluations exit nonzero.
 
 ### Fixed
 
