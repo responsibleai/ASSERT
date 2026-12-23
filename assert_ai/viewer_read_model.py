@@ -144,7 +144,9 @@ def _file_metadata(path: Path, *, relative_to: Path) -> dict[str, Any]:
     }
 
 
-def _iter_jsonl_with_offsets(path: Path) -> list[tuple[int, int, dict[str, Any]]]:
+def _iter_jsonl_with_offsets(
+    path: Path, *, allow_incomplete_tail: bool = False
+) -> list[tuple[int, int, dict[str, Any]]]:
     if not path.exists():
         raise ViewerReadModelBuildError(f"Missing JSONL artifact: {path}")
 
@@ -158,8 +160,11 @@ def _iter_jsonl_with_offsets(path: Path) -> list[tuple[int, int, dict[str, Any]]
                 offset += length
                 continue
             try:
-                row = json.loads(stripped)
-            except json.JSONDecodeError as exc:
+                row = json.loads(stripped.decode("utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                if allow_incomplete_tail and not raw_line.endswith(b"\n"):
+                    log.warning("%s:%d: Ignoring an incomplete final JSONL record", path, line_number)
+                    break
                 raise ViewerReadModelBuildError(
                     f"Invalid JSONL in {path} on line {line_number}: {exc}"
                 ) from exc
@@ -581,7 +586,7 @@ def build_run_viewer_artifacts(run_dir: Path, *, suite_dir: Path | None = None) 
     viewer_dir.mkdir(parents=True, exist_ok=True)
     _remove_legacy_viewer_files(run_dir)
 
-    inference_rows = _iter_jsonl_with_offsets(inference_set_path)
+    inference_rows = _iter_jsonl_with_offsets(inference_set_path, allow_incomplete_tail=True)
     transcript_index_meta = _write_transcript_index(
         run_dir=run_dir,
         relative_root=relative_root,
@@ -615,7 +620,7 @@ def build_run_viewer_artifacts(run_dir: Path, *, suite_dir: Path | None = None) 
                 raise ViewerReadModelBuildError(f"Duplicate {kind}:{test_case_id} row in {test_set_path}")
             test_cases_by_id[key] = row
 
-    score_rows = _iter_jsonl_with_offsets(scores_path)
+    score_rows = _iter_jsonl_with_offsets(scores_path, allow_incomplete_tail=True)
     prompt_rows: list[dict[str, Any]] = []
     audit_rows: list[dict[str, Any]] = []
     for _, _, row in score_rows:

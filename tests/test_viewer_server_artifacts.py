@@ -534,6 +534,24 @@ class ViewerServerArtifactsTest(unittest.TestCase):
             with self.assertRaisesRegex(ViewerReadModelBuildError, "Duplicate prompt:test-case-1 row"):
                 build_run_viewer_artifacts(run_dir)
 
+    def test_rebuild_ignores_only_an_unfinished_final_run_record(self) -> None:
+        with TemporaryDirectory() as tmp_dir:
+            run_dir = Path(tmp_dir) / "suite" / "run"
+            run_dir.mkdir(parents=True)
+            row = b'{"type":"prompt","test_case_id":"case-1"}\n'
+            (run_dir / "inference_set.jsonl").write_bytes(row)
+            scores = run_dir / "scores.jsonl"
+            tail = b'{"value":"\xe2\x82'
+            scores.write_bytes(row + tail)
+
+            with self.assertLogs("assert_ai.viewer_read_model", level="WARNING"):
+                result = build_run_viewer_artifacts(run_dir)
+            self.assertIn(str(Path(".viewer") / "viewer_score_index.json"), result["built_files"])
+
+            scores.write_bytes(row + tail + b"\n")
+            with self.assertRaisesRegex(ViewerReadModelBuildError, "Invalid JSONL"):
+                build_run_viewer_artifacts(run_dir)
+
     def test_load_judged_prompts_surfaces_invalid_scores_jsonl(self) -> None:
         with TemporaryDirectory(dir=ROOT / "viewer") as tmp_dir:
             tmp_root = Path(tmp_dir)
