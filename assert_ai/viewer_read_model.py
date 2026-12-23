@@ -586,6 +586,7 @@ def build_run_viewer_artifacts(run_dir: Path, *, suite_dir: Path | None = None) 
     viewer_dir.mkdir(parents=True, exist_ok=True)
     _remove_legacy_viewer_files(run_dir)
 
+    inference_metadata = _file_metadata(inference_set_path, relative_to=relative_root)
     inference_rows = _iter_jsonl_with_offsets(inference_set_path, allow_incomplete_tail=True)
     transcript_index_meta = _write_transcript_index(
         run_dir=run_dir,
@@ -620,6 +621,7 @@ def build_run_viewer_artifacts(run_dir: Path, *, suite_dir: Path | None = None) 
                 raise ViewerReadModelBuildError(f"Duplicate {kind}:{test_case_id} row in {test_set_path}")
             test_cases_by_id[key] = row
 
+    scores_metadata = _file_metadata(scores_path, relative_to=relative_root)
     score_rows = _iter_jsonl_with_offsets(scores_path, allow_incomplete_tail=True)
     prompt_rows: list[dict[str, Any]] = []
     audit_rows: list[dict[str, Any]] = []
@@ -721,15 +723,23 @@ def build_run_viewer_artifacts(run_dir: Path, *, suite_dir: Path | None = None) 
         VIEWER_SCORE_INDEX_FILE: score_index_meta,
     }
 
+    # A resumed run may repair a tail while the viewer is indexing the old rows.
+    artifact_snapshots = (
+        (inference_set_path, inference_metadata),
+        (scores_path, scores_metadata),
+    )
+    for path, metadata in artifact_snapshots:
+        if _file_metadata(path, relative_to=relative_root) != metadata:
+            raise ViewerReadModelBuildError(
+                f"{path} changed during viewer rebuild. Retry when the run is idle."
+            )
+
     manifest_payload = {
         "schema_version": VIEWER_READ_MODEL_SCHEMA_VERSION,
         "generator_version": VIEWER_READ_MODEL_GENERATOR_VERSION,
         "suite_id": suite_dir.name,
         "run_id": run_dir.name,
-        "source_files": {
-            "inference_set.jsonl": _file_metadata(inference_set_path, relative_to=relative_root),
-            "scores.jsonl": _file_metadata(scores_path, relative_to=relative_root),
-        },
+        "source_files": {path.name: metadata for path, metadata in artifact_snapshots},
         "derived_files": derived_files,
     }
     if test_set_path.exists():

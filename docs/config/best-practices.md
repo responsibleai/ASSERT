@@ -55,6 +55,8 @@ If an interruption leaves an incomplete final record in `inference_set.jsonl`
 or `scores.jsonl`, the next append discards that fragment and preserves the
 complete records. Until then, the viewer index ignores only the unfinished
 final record, with a warning. Resume a given run from only one process at a time.
+If the viewer reports that an artifact changed during a rebuild, retry the
+rebuild when the run is idle.
 
 Increasing the threshold permits partial results; it does **not** restore missing
 judgments or establish safety. Review scoring coverage and content-filter
