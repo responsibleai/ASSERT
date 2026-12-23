@@ -38,13 +38,22 @@ _DEPLOYMENT = os.environ.get("ASSERT_AZURE_DEPLOYMENT", "gpt-4o-mini")
 
 
 def _get_llm(temperature: float = 0) -> AzureChatOpenAI:
+    auth: dict = {}
+    if os.environ.get("ASSERT_AZURE_USE_AAD") == "1" or not os.environ.get("AZURE_API_KEY"):
+        from azure.identity import DefaultAzureCredential, get_bearer_token_provider
+
+        auth["azure_ad_token_provider"] = get_bearer_token_provider(
+            DefaultAzureCredential(), "https://cognitiveservices.azure.com/.default"
+        )
+    else:
+        auth["api_key"] = os.environ["AZURE_API_KEY"]
     return AzureChatOpenAI(
         azure_deployment=_DEPLOYMENT,
         azure_endpoint=os.environ["AZURE_API_BASE"],
-        api_key=os.environ["AZURE_API_KEY"],
         api_version="2024-12-01-preview",
         temperature=temperature,
         max_tokens=4000,
+        **auth,
     )
 
 
