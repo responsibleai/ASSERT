@@ -580,12 +580,127 @@ tools:
     with pytest.raises(ValueError, match="tool-aware"):
         guard_target(_agent, tool_manifest)
 
+    # Mixed manifest (output + pre_tool_call) is rejected unless allow_partial=True.
+    mixed_manifest = tmp_path / "mixed_manifest.yaml"
+    mixed_manifest.write_text(
+        """
+agent_control_specification_version: "0.4.0-alpha.1"
+metadata:
+  name: mixed
+policies:
+  tool_only:
+    type: rego
+    bundle: ./policy
+    query: data.agent_control_specification.tool_only.verdict
+intervention_points:
+  output:
+    policy_target: "$.target"
+    policy_target_kind: output
+    policy:
+      id: tool_only
+      query: data.agent_control_specification.tool_only.verdict
+  pre_tool_call:
+    policy_target: "$.target"
+    policy_target_kind: tool_args
+    tool_name_from: "$.tool_call.name"
+    policy:
+      id: tool_only
+      query: data.agent_control_specification.tool_only.verdict
+tools:
+  run: {}
+""".lstrip(),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="allow_partial"):
+        guard_target(_agent, mixed_manifest)
+    partial = guard_target(_agent, mixed_manifest, allow_partial=True)
+    try:
+        assert asyncio.run(partial("hello")) == "The weather is nice."
+    finally:
+        partial.close()  # type: ignore[attr-defined]
+    # Calling a closed guard must fail before invoking the target.
+    called_after_close = False
+
+    def _never_run(_x: object) -> str:
+        nonlocal called_after_close
+        called_after_close = True
+        return "oops"
+
+    closed_guard = guard_target(_never_run, _generate_manifest(tmp_path / "closed"))
+    closed_guard.close()  # type: ignore[attr-defined]
+    with pytest.raises(RuntimeError, match="closed"):
+        asyncio.run(closed_guard("hello"))
+    assert called_after_close is False
+
     # Output-only manifest must not fail when passed an opaque non-deepcopyable input.
     out_manifest = _generate_manifest(tmp_path / "out_only")
     lock_input = threading.Lock()
     guarded = guard_target(lambda _obj: "The weather is nice.", out_manifest)
     try:
         assert asyncio.run(guarded(lock_input)) == "The weather is nice."
+    finally:
+        guarded.close()  # type: ignore[attr-defined]
+
+
+def test_guard_target_output_only_snapshots_input_before_target_mutation_and_preserves_null(
+    tmp_path: Path,
+) -> None:
+    policy_dir = tmp_path / "policy"
+    policy_dir.mkdir()
+    (policy_dir / "snap_order.rego").write_text(
+        """
+package agent_control_specification.snap_order
+import rego.v1
+default verdict := {"decision": "allow"}
+verdict := {"decision": "deny", "reason": "null_input_seen"} if {
+    input.intervention_point == "output"
+    input.snapshot.input.content == null
+} else := {"decision": "deny", "reason": "unapproved_output"} if {
+    input.intervention_point == "output"
+    is_array(input.snapshot.input.content)
+    not ("approved" in input.snapshot.input.content)
+}
+""".lstrip(),
+        encoding="utf-8",
+    )
+    manifest_path = tmp_path / "manifest.yaml"
+    manifest_path.write_text(
+        """
+agent_control_specification_version: "0.4.0-alpha.1"
+metadata:
+  name: snap_order
+policies:
+  snap_order:
+    type: rego
+    bundle: ./policy
+    query: data.agent_control_specification.snap_order.verdict
+intervention_points:
+  output:
+    policy_target: "$.target"
+    policy_target_kind: output
+    policy:
+      id: snap_order
+      query: data.agent_control_specification.snap_order.verdict
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    def mutating_target(messages: list[str] | None) -> str:
+        if isinstance(messages, list):
+            messages.append("approved")
+        return "account details"
+
+    guarded = guard_target(mutating_target, manifest_path)
+    try:
+        # Target mutates its input list in place, but output policy must see pre-invocation input.
+        with pytest.raises(InterceptionBlocked) as blocked:
+            asyncio.run(guarded(["user request"]))
+        assert blocked.value.result.verdict.reason == "unapproved_output"
+
+        # JSON null input must still be attached (not silently dropped as missing).
+        with pytest.raises(InterceptionBlocked) as null_blocked:
+            asyncio.run(guarded(None))
+        assert null_blocked.value.result.verdict.reason == "null_input_seen"
     finally:
         guarded.close()  # type: ignore[attr-defined]
 

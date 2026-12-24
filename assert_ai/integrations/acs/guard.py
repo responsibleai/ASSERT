@@ -78,6 +78,7 @@ _MAX_RECORDS = 256
 _DEFAULT_MAX_CONCURRENCY = 16
 _DEFAULT_APPROVAL_TIMEOUT = 30.0
 _CAPACITY_EXCEEDED_REASON = "runtime_error:acs_guard_capacity_exceeded"
+_MISSING_INPUT = object()
 # agent-hooks 0.1 context members (envelope, every point's L1 members, and L2).
 # Host snapshot fields share the context's top level, so none may reuse these.
 _RESERVED_CONTEXT_KEYS = frozenset(
@@ -343,6 +344,7 @@ def guard_target(
     approval_timeout: float | None = _DEFAULT_APPROVAL_TIMEOUT,
     max_concurrency: int = _DEFAULT_MAX_CONCURRENCY,
     record_sink: Callable[[Any], None] | None = None,
+    allow_partial: bool = False,
 ) -> Callable[..., Awaitable[Any]]:
     """Return an async, policy-guarded version of an ASSERT callable target.
 
@@ -350,8 +352,11 @@ def guard_target(
     value to an output value. Sync targets run in a worker thread so they never
     block the event loop. The returned callable enforces the ACS ``input``
     point on the detached argument and the ``output`` point on the detached
-    result, for the points the activated policy governs. On ``output``, the
-    effective (post-transform) input is attached at ``input.snapshot.input.content``.
+    result, for the points the activated policy governs. On ``output``, a
+    pre-invocation detached copy of the JSON-compatible input (post-transform
+    when ``input`` is governed) is attached at ``input.snapshot.input.content``;
+    non-JSON opaque inputs are omitted, so rules that require it should fail
+    closed when absent.
 
     ``snapshot`` adds host fields to every agent-hooks context, and the returned
     callable accepts per-call fields with the ``agent_control_snapshot={...}``
@@ -369,7 +374,8 @@ def guard_target(
     least ``pipeline.inference.concurrency``) that retain capacity until the
     underlying native call exits; saturation fails closed with
     ``runtime_error:acs_guard_capacity_exceeded``. Call ``guarded.close()`` or
-    ``await guarded.aclose()`` to shut down owned worker pools deterministically.
+    ``await guarded.aclose()`` to stop accepting new calls and shut down owned
+    worker pools (running native evaluations cannot be forcibly interrupted).
 
     ``annotator_dispatcher`` handles annotators declared in the manifest; when
     omitted, annotator calls fail closed locally without making network calls.
@@ -380,8 +386,8 @@ def guard_target(
     without blocking or transforming).
 
     Raises ``ValueError`` if the activated manifest governs neither ``input``
-    nor ``output`` (for example, a tool-only manifest that requires a
-    tool-aware agent-hooks host).
+    nor ``output``, or if it declares unsupported points (such as
+    ``pre_tool_call`` / ``post_tool_call``) and ``allow_partial`` is ``False``.
     """
     enforcement_mode = EnforcementMode(mode)
     _validate_agent_id(agent_id)
@@ -396,12 +402,23 @@ def guard_target(
         perf_telemetry=perf_telemetry,
     )
     governed = tuple(point for point in _GUARDED_POINTS if policy.governs(point))
+    unsupported = tuple(
+        point for point in policy.intervention_points if point not in _GUARDED_POINTS
+    )
     if not governed:
         declared = ", ".join(policy.intervention_points) or "(none)"
         raise ValueError(
             f"ACS manifest governs {declared}, none of which are enforced by "
             "guard_target() (which only guards 'input' and 'output'). Use a "
             "tool-aware agent-hooks host for tool intervention points."
+        )
+    if unsupported and not allow_partial:
+        unsupported_list = ", ".join(unsupported)
+        raise ValueError(
+            f"ACS manifest declares unsupported intervention point(s) {unsupported_list} "
+            "that guard_target() cannot enforce (only 'input' and 'output' are guarded). "
+            "Use a tool-aware agent-hooks host, or pass allow_partial=True to enforce "
+            "only input/output points explicitly."
         )
 
     executors: list[ThreadPoolExecutor] = []
@@ -454,12 +471,15 @@ def guard_target(
             at=governed,
         )
     default_snapshot = copy.deepcopy(dict(snapshot or {}))
+    closed = threading.Event()
 
     async def guarded(
         input_value: Any,
         *,
         agent_control_snapshot: Mapping[str, Any] | None = None,
     ) -> Any:
+        if closed.is_set():
+            raise RuntimeError("ACS guard has been closed")
         ambient = {
             **copy.deepcopy(default_snapshot),
             **copy.deepcopy(dict(agent_control_snapshot or {})),
@@ -483,13 +503,19 @@ def guard_target(
             effective_input = input_value
             target_arg = input_value
 
+        # Capture the paired output-check input snapshot BEFORE invoking the
+        # target so an in-place target mutation cannot alter what the output
+        # policy judges against.
+        input_snapshot = (
+            _try_deepcopy_json_input(effective_input) if "output" in governed else _MISSING_INPUT
+        )
+
         output = await _invoke_target(target, target_arg)
 
         if "output" in governed:
             detached_output = copy.deepcopy(output)
             context = _with_ambient(builder.output(content=detached_output), copy.deepcopy(ambient))
-            input_snapshot = _try_deepcopy_json_input(effective_input)
-            if input_snapshot is not None:
+            if input_snapshot is not _MISSING_INPUT:
                 context["input"] = {
                     "content": input_snapshot,
                     "role": "user",
@@ -501,9 +527,11 @@ def guard_target(
     owned_executors = tuple(executors)
 
     def _close() -> None:
+        closed.set()
         _shutdown_executors(owned_executors)
 
     async def _aclose() -> None:
+        closed.set()
         _shutdown_executors(owned_executors)
 
     guarded.close = _close  # type: ignore[attr-defined]
@@ -514,14 +542,14 @@ def guard_target(
     return guarded
 
 
-def _try_deepcopy_json_input(value: Any) -> Any | None:
-    """Return a detached copy for paired output checks, or None for opaque objects."""
+def _try_deepcopy_json_input(value: Any) -> Any:
+    """Return a detached copy for paired output checks, or ``_MISSING_INPUT`` for opaque objects."""
     if value is None or isinstance(value, (str, int, float, bool, list, dict)):
         try:
             return copy.deepcopy(value)
         except (TypeError, ValueError, copy.Error):
-            return None
-    return None
+            return _MISSING_INPUT
+    return _MISSING_INPUT
 
 
 def _shutdown_executors(executors: tuple[ThreadPoolExecutor, ...]) -> None:
