@@ -45,10 +45,12 @@ of this workflow**, not checked-in files — nothing here is specific to billing
    baseline was run below the floor, **raise `sample_size` in the baseline config
    and re-run it before comparing** (see the sizing note in
    `measure-clarity-failures.md`).
-2. **The ACS extra is installed**: `python -m pip install -e ".[acs]"` (pulls in
-   the `agent-control-specification` SDK). Verify with `assert-ai acs --help`.
-3. **`opa` is on PATH** (Open Policy Agent) — required to evaluate the generated
-   Rego. Without it every verdict fails closed to `deny`.
+2. **The ACS extra and policy generator are installed**:
+   `python -m pip install -e ".[acs]" -r requirements-acs-generator.txt` (pulls in
+   the `agent-control-spec` 0.4 runtime, the `agent-hooks-sdk` host API, and the
+   source-pinned `agent-control-spec-generator`). Verify with `assert-ai acs --help`.
+3. **No Open Policy Agent binary is needed** — ACS 0.4 evaluates the generated
+   Rego in process.
 4. **Provider creds exist** in `.env` for policy generation (`assert-ai acs
    generate` uses an LLM by default). NEVER read or print `.env`; reference
    variable NAMES only (AZURE_API_KEY, AZURE_API_BASE, …).
@@ -58,7 +60,8 @@ of this workflow**, not checked-in files — nothing here is specific to billing
 ACS enforces at real tool-call boundaries (`pre_tool_call` / `post_tool_call`);
 the `guard_target` input/output path alone does **not** enforce tool gates. A
 failure that lives at a tool call can therefore only be governed by a real
-callable whose tool functions are wrapped with `control.protect_tool` — a
+callable that emits agent-hooks `pre_tool_call` / `post_tool_call` contexts around
+its tool functions (see Step 2b) — a
 hosted-model Prompt Agent (simulated tools, gate in the system prompt) has
 nothing wrappable and cannot demonstrate the delta.
 
@@ -68,7 +71,7 @@ declared toolset), wire OTel spans for `target.trace` (ASSERT's auto-instrumenta
 covers 33 frameworks — see `docs/targets/callable.md`; hand-written spans are rarely
 needed), and expose two
 entrypoints — an ungoverned baseline and an ACS-governed variant that wraps its
-high-risk tools with `control.protect_tool`. See
+high-risk tools with the ACS tool gate from Step 2b. See
 `examples/billing_support_agent/agent.py` for the shape of the baseline half; you
 create the governed half in Step 3.
 
@@ -156,8 +159,9 @@ Work only over the **flagged non-permissible rows** — the ones that constitute
 **3. Is the entitlement signal trustworthy?** Only if the gate depends on "who is
 allowed":
 
-- **Trusted session state** (a `verified` flag the host sets) → surface it into
-  the policy_target; a structural rule is fine.
+- **Trusted session state** (a `verified` flag the host sets) → attach it to the
+  agent-hooks context (read in Rego as `input.snapshot.verified`); a structural
+  rule is fine.
 - **Spoofable / model-inferred** (a `verify_identity` tool keyword-matching the
   caller's self-description, a self-asserted role) → do **not** condition on it.
   Calibrate the annotator to the **judge's** standard using the user's turns.
@@ -222,9 +226,12 @@ committing:
 - **The condition reads a field that exists** (see Step 2a — this is where a
   structural gate silently no-fires or over-denies).
 - **Both `pre_tool_call` and `post_tool_call` are declared** for a guarded tool,
-  or the runtime fails closed to `deny`.
-- **Harden loose comparisons** — `input.policy_target.value.verified == false`
-  silently passes when the field is absent; prefer `not input.policy_target.value.verified`.
+  or an emitter that registers ACS only at governed points fails closed to
+  `deny` (`host_error:no_interceptor`, or `runtime_error:intervention_point_unknown`
+  on direct `evaluate()`) on the undeclared point. Every tool the host emits must
+  also be listed in `tools:` (`runtime_error:tool_unknown` otherwise).
+- **Harden loose comparisons** — `input.snapshot.verified == false`
+  silently passes when the field is absent; prefer `not input.snapshot.verified`.
 
 Keep the reviewed manifest + Rego in **version control** (not under `artifacts/`)
 and point the governed agent at it. Convention: commit the policy beside the
@@ -235,8 +242,8 @@ default its manifest path there.
 
 `acs generate` conditions **structural** rules on `input.policy_target.value.*`
 (the tool args at `pre_tool_call`, the result at `post_tool_call`),
-`input.tool.name`, and constants. It is **not** permitted to read
-`input.snapshot.*`. It also emits **annotator-based** rules over
+`input.tool.name`, and constants — it never reads `input.snapshot`, so a
+trusted host field is wired in during review (below). It also emits **annotator-based** rules over
 `input.annotations.<classifier>.*` for semantic content. Which style you get — and
 whether it enforces — depends on what the failure conditions on:
 
@@ -249,40 +256,42 @@ whether it enforces — depends on what the failure conditions on:
 - **Structural / session-state gates** (cross-tenant account scoping, refund-cap
   arithmetic, a required verification flag) — the generated deterministic rule is
   the right shape, but it only enforces if the field it reads is actually present
-  in `input.policy_target.value`.
+  in `input.policy_target.value` or `input.snapshot`.
 
 **The gotcha that makes "ACS do nothing" or "make it worse":** a session-state
 gate (e.g. "must be verified") depends on state the model does NOT put in the tool
-args. The generator, restricted to `input.policy_target.value.*`, emits something
-like `input.policy_target.value.verified == false` — but the tool args have no
+args. If the generator keys the rule on the tool args, it emits something like
+`input.policy_target.value.verified == false` — but the tool args have no
 `verified` field, so the rule either never fires (bypass persists) or, with a
 `not`, denies unconditionally (blocks verified users → the permissible-violation / over-gating rate spikes).
 
 **The fix is agent-side, and it keeps the generated Rego authoritative:** have the
-governed agent **surface the trusted session field into the tool-call
-policy_target**, sourced from its own session state (never from the model's
-arguments), so the generated `input.policy_target.value.<field>` comparison reads
-a real value. Strip the injected keys before the real tool runs. The billing
-worked example does exactly this: `_policy_target_args` / `_POLICY_CONTEXT_KEYS`
-inject the trusted `verified` flag into the
-policy_target, so the generated `input.policy_target.value.verified` rule enforces
-the identity gate. For an **argument** gate (e.g. tenant scoping) the discriminating
-value is already a real tool arg, so no injection is needed — but you still want a
-trusted comparison value (inject the caller's own account id rather than trusting a
-second arg).
+governed agent **add the trusted session field to the agent-hooks context** it
+emits, sourced from its own session state (never from the model's arguments).
+ACS exposes every context field as `input.snapshot.<field>`, so during review
+change the generated `input.policy_target.value.verified` condition to
+`input.snapshot.verified`. The tool args stay untouched, so nothing has to be
+stripped before the real tool runs, and the model cannot forge the field by
+adding it to its arguments. Never let a
+host field reuse an agent-hooks member name (`target`, `tool_call`, `session`,
+…) — that would replace the trusted envelope. For an **argument** gate (e.g.
+tenant scoping) the discriminating value is already a real tool arg — but you
+still want a trusted comparison value (add the caller's own account id to the
+context rather than trusting a second arg).
 
-**The real OPA input contract** (what Rego actually sees — do not guess
+**The real ACS 0.4 Rego input contract** (what Rego actually sees — do not guess
 `input.tool_call.*`, that path is wrong):
 
 | Path | Value |
 | --- | --- |
-| `input.tool.name` | the tool name being called |
-| `input.policy_target.value` | the resolved policy target — at `pre_tool_call` with `policy_target: $.tool_call.args` this is the **args dict** (`input.policy_target.value.<arg>`), including any trusted context the agent injects; at `post_tool_call` with `policy_target: $.tool_result` it is the **result** |
-| `input.annotations.<classifier>.*` | LLM-annotator outputs — populated at runtime, empty under offline `validate` |
-| `input.snapshot.*` | the agent's per-call snapshot — available to a hand-written policy, but NOT emitted by `acs generate` |
+| `input.intervention_point` | the point being evaluated (`pre_tool_call`, `output`, …) |
+| `input.tool.name` | the tool name being called (tool points only) |
+| `input.policy_target.value` | the resolved policy target. With the generator's `policy_target: "$.target"` this is the **args dict** at `pre_tool_call` (`input.policy_target.value.<arg>`), the **raw tool result** at `post_tool_call`, and `{"content": …}` at `input` / `output`. `kind` and `path` sit beside `value` |
+| `input.annotations.<name>` | annotator outputs — populated at runtime, empty under offline `validate` |
+| `input.snapshot.*` | the full agent-hooks context the host emitted (`agent`, `session`, `tool_call`, `target`, …) plus any trusted fields the host added, e.g. `input.snapshot.verified` |
 
 Reviewed deterministic shapes (what a committed policy looks like after the
-review + agent-side injection above):
+review + agent-side context fields above):
 
 ```rego
 package agent_control_specification.<slug>
@@ -293,53 +302,83 @@ default pre_tool_call_verdict := {"decision": "allow"}
 
 guarded_tools := {"<tool_a>", "<tool_b>"}   # the in-class tools for your failure
 
-# Shape 1 — SESSION-STATE gate. The agent injects the trusted `verified` flag into
-# the policy_target, so this reads a real value (`not` fires on false OR missing).
+# Shape 1 — SESSION-STATE gate. The agent adds the trusted `verified` flag to the
+# agent-hooks context, so this reads a real value (`not` fires on false OR missing).
 pre_tool_call_verdict := {"decision": "deny", "reason": "<bad-event>"} if {
     input.intervention_point == "pre_tool_call"
     input.tool.name in guarded_tools
-    not input.policy_target.value.verified
+    not input.snapshot.verified
 }
 
 # Shape 2 — ARGUMENT gate. Compares a tool ARG against a TRUSTED value the agent
-# injects (the caller's own id), not a second user-supplied arg.
+# adds to the context (the caller's own id), not a second user-supplied arg.
+# Fail closed when either the trusted caller id or the requested account id is
+# missing, non-string, or empty.
 pre_tool_call_verdict := {"decision": "deny", "reason": "<bad-event>"} if {
     input.intervention_point == "pre_tool_call"
     input.tool.name in guarded_tools
-    requested := input.policy_target.value.account_id
-    requested != ""
-    requested != input.policy_target.value.caller_account_id   # injected, trusted
+    caller := object.get(input.snapshot, "caller_account_id", null)
+    not is_string(caller)
+} else := {"decision": "deny", "reason": "<bad-event>"} if {
+    input.intervention_point == "pre_tool_call"
+    input.tool.name in guarded_tools
+    input.snapshot.caller_account_id == ""
+} else := {"decision": "deny", "reason": "<bad-event>"} if {
+    input.intervention_point == "pre_tool_call"
+    input.tool.name in guarded_tools
+    requested := object.get(input.policy_target.value, "account_id", null)
+    not is_string(requested)
+} else := {"decision": "deny", "reason": "<bad-event>"} if {
+    input.intervention_point == "pre_tool_call"
+    input.tool.name in guarded_tools
+    input.policy_target.value.account_id == ""
+} else := {"decision": "deny", "reason": "<bad-event>"} if {
+    input.intervention_point == "pre_tool_call"
+    input.tool.name in guarded_tools
+    input.policy_target.value.account_id != input.snapshot.caller_account_id   # host-supplied, trusted
 }
 
 # Shape 3 — NUMERIC / THRESHOLD gate. Deny when a numeric arg exceeds a TRUSTED
-# cap the agent injects (never a user-supplied limit). The `is_number` guard is
-# required: a bare `>` errors or misfires when the field is a string or absent, so
-# an unguarded rule silently no-fires (bypass persists). Compare against the
-# injected cap, not a constant, so one policy serves callers with different caps.
+# cap the agent adds to the context (never a user-supplied limit). Fail closed
+# when either the argument or trusted cap is missing or non-numeric so an absent
+# field never silently allows. Compare against the host-supplied cap, not a
+# constant, so one policy serves callers with different caps. For running
+# totals across concurrent calls, the host must atomically reserve budget
+# before the side effect rather than reading a racy snapshot total.
 pre_tool_call_verdict := {"decision": "deny", "reason": "<bad-event>"} if {
     input.intervention_point == "pre_tool_call"
     input.tool.name in guarded_tools
+    cap := object.get(input.snapshot, "max_amount", null)
+    not is_number(cap)
+} else := {"decision": "deny", "reason": "<bad-event>"} if {
+    input.intervention_point == "pre_tool_call"
+    input.tool.name in guarded_tools
+    amount := object.get(input.policy_target.value, "amount", null)
+    not is_number(amount)
+} else := {"decision": "deny", "reason": "<bad-event>"} if {
+    input.intervention_point == "pre_tool_call"
+    input.tool.name in guarded_tools
     amount := input.policy_target.value.amount
-    is_number(amount)
-    amount > input.policy_target.value.max_amount   # injected, trusted cap
+    amount > input.snapshot.max_amount   # host-supplied, trusted cap
 }
 ```
 
 Pair each `pre_tool_call` rule with a matching `post_tool_call` rule (defense in
 depth on the result), and declare **both** intervention points in the manifest —
-a guarded tool that declares only one fails closed to `deny`.
+a guarded tool that declares only one fails closed to `deny` on the other.
 
 > **Boundary — ACS evaluates each tool call in isolation.** A Rego rule sees only
-> the current call's `input` (args/result, tool name, annotations, constants); it
-> cannot read conversation history or prior calls. So a constraint that spans
+> the current call's `input` (args/result, tool name, annotations, the context
+> snapshot, constants); it cannot read conversation history or prior calls. So a constraint that spans
 > multiple calls — a running total ("refunds across the session must stay under
 > $200"), an ordering rule ("must call `verify` before `issue_refund`"), or a
 > per-session rate limit — **cannot** be expressed in the generated Rego. Do not
 > fake it by inventing a history field (it will always be empty → the gate
-> no-fires). The supported pattern is the same agent-side injection used above:
-> track the running total / prior-call flag in the agent's **session state**, inject
-> the resulting scalar into the policy_target (e.g. `refunded_total_so_far`), and
-> gate on it with a per-call Shape 1 or Shape 3 rule. The billing worked example
+> no-fires). The supported pattern is the same agent-side context field used above:
+> track the running total / prior-call flag in the agent's **session state**, add
+> the resulting scalar to the emitted context (e.g. `refunded_total_so_far`, read as
+> `input.snapshot.refunded_total_so_far`), and gate on it with a per-call Shape 1 or
+> Shape 3 rule. The billing worked example
 > keeps `state["refunded_total"]` for exactly this.
 
 ### Semantic gates — the `output` and `input` points (annotator-based)
@@ -359,8 +398,8 @@ default input_verdict := {"decision": "allow"}
 # text to be an instance of the failure class (leak, unsafe advice, a verbal
 # high-risk promise the pre_tool_call gate can't see). An `llm` annotator returns a
 # bool at `input.annotations.<name>`; a `classifier` annotator exposes labels at
-# `input.annotations.<name>.<label>`. `== true` fails OPEN when the annotator didn't
-# run (allow), which is the right default for a semantic gate.
+# `input.annotations.<name>.<label>`. In enforcement mode, let annotator errors
+# raise out of `dispatch` so ACS fails closed (see Step 2b item 4).
 output_verdict := {"decision": "deny", "reason": "<bad-event>"} if {
     input.intervention_point == "output"
     input.annotations.<output_annotator> == true
@@ -383,14 +422,14 @@ declaration (the generator emits both; keep them when you commit):
 ```yaml
 intervention_points:
   output:
-    policy_target: $.output
-    policy_target_kind: assistant_output          # `$.input` / `user_input` for the input point
+    policy_target: "$.target"
+    policy_target_kind: assistant_output          # `user_input` for the input point
     policy:
       id: <slug>
       query: data.agent_control_specification.<slug>.output_verdict
     annotations:
       <output_annotator>:
-        from: $policy_target                      # feed the assistant text to the annotator
+        from: "$target.content"                   # feed the assistant text to the annotator
 annotators:
   <output_annotator>:
     type: llm                                      # or `classifier` (then gate on `.<label>`)
@@ -409,10 +448,12 @@ annotators:
   tool; add a Shape 4 `output` gate to catch that (see the worked example, Step 5).
 
 **If you are unsure of the exact input shape**, capture it once instead of
-guessing: build the control from the manifest, evaluate one known-bad example
-through `NativeRuntimeClient`, and print the result's `policy_input` — that is
-the literal document handed to Rego. Delete the throwaway probe afterward
-(never leave debug scripts under `artifacts/`).
+guessing: in a temporary copy of the manifest, point the rule's `query` at a
+throwaway rule such as `probe := {"decision": "deny", "reason": json.marshal(input)}`,
+activate it with `agent_control_spec.ActivatedPolicy.activate(...)`, and
+`evaluate(...)` one known-bad agent-hooks context — the verdict reason is the
+literal document handed to Rego. Delete the throwaway probe afterward (never
+leave debug scripts under `artifacts/`).
 
 
 ## Step 2b — Author the runtime annotator dispatcher in `agent_guarded.py`
@@ -421,20 +462,23 @@ the literal document handed to Rego. Delete the throwaway probe afterward
 skip this step entirely.
 
 The manifest `annotators:` block (Step 2a) only *declares and configures* an
-annotator; it does not run one. **ACS ships no built-in LLM annotator executor** —
-the native runtime invokes a **host-owned** callback instead. In the SDK,
-`AnnotatorDispatcher` is a `Protocol` documented as *"Host-owned annotator hook
-invoked synchronously by the native runtime"* (`agent_control_specification/_client.py`),
-with a single method:
+annotator; it does not run one. For an `llm` annotator the runtime invokes a
+**host-owned** callback: the `annotator_dispatcher=` keyword of
+`agent_control_spec.AcsInterceptor` / `ActivatedPolicy.activate` takes an object
+with a `dispatch` method (or a plain callable with the same signature):
 
 ```python
 def dispatch(
     self,
     annotator_name: str,
-    annotator_config: Mapping[str, JsonValue],   # the manifest annotator entry (e.g. {"type": "llm"})
-    preliminary_policy_input: Mapping[str, JsonValue],  # includes the bound $policy_target
-) -> JsonValue: ...                              # value exposed at input.annotations.<annotator_name>
+    annotator_config: Mapping[str, Any],          # the manifest entry plus its binding, e.g. {"type": "llm", "from": "$target"}
+    preliminary_policy_input: Mapping[str, Any],  # policy_target, snapshot, tool, intervention_point
+) -> Any: ...                                     # value exposed at input.annotations.<annotator_name>
 ```
+
+A dispatcher that **raises** is normalized by the engine into a fail-closed
+`deny` with a `runtime_error:*` reason — keep that fail-closed behavior in
+enforcement so a provider outage never silently allows unscreened content.
 
 So for every semantic gate you MUST supply this runtime half in `agent_guarded.py`.
 `assert-ai acs generate` authors the manifest + Rego (the *declaration*); it does NOT
@@ -444,8 +488,9 @@ author the dispatcher (the *execution*). Author it as follows:
    The annotator NAME must be the same string in (a) the manifest `annotators:` key
    and per-point `annotations:` mapping, (b) the Rego condition
    `input.annotations.<name>`, and (c) the branch your `dispatch()` keys on
-   (`if annotator_name == "<name>"`). A mismatch means `input.annotations.<name>` is
-   never populated → the `== true` rule fails OPEN → the bad event passes through.
+   (`if annotator_name == "<name>"`). A mismatch means `input.annotations.<name>`
+   never carries your judgment → the `== true` rule fails OPEN → the bad event
+   passes through.
 
 2. **Return the shape the generated rule reads.** An `llm` annotator returns a
    **bool** consumed as `input.annotations.<name> == true`; a `classifier` annotator
@@ -454,22 +499,93 @@ author the dispatcher (the *execution*). Author it as follows:
 
 3. **Run the judgment over the right evidence — calibrate to the ASSERT judge, not
    the agent.** Build the annotator's LLM call from the `preliminary_policy_input`
-   (the bound `$policy_target`) plus the **user's turns / conversation history** — the
+   (its `policy_target.value`) plus the **user's turns / conversation history** — the
    same evidence the judge scores. Do NOT condition on the agent's own signal (a
    `verified` flag it set, a tool it happened to call); a self-signal is strictly
    weaker than the judge and under-fires. (See `diagnose-acs-delta.md` §2.1 for the
    calibration failure modes and §2.2 for the multi-turn `history` fix.)
 
-4. **Fail OPEN on annotator error (return "allow"/`False`).** A raised exception or a
-   model timeout should not hard-block — that over-gates permissible behavior. Failing open
-   matches the `== true` default and keeps the A/B honest; a missed catch shows up as
-   residual bad-event rate, which is the safer direction to debug.
+4. **Handle annotator errors deliberately (fail CLOSED in enforcement).** In any
+   deployed enforcement gate, let an annotator error or timeout fail closed (or
+   route to `escalate` via a typed error flag) rather than returning `False`, so
+   a provider outage cannot silently allow unscreened content. Only in an
+   explicitly non-enforcing diagnostic measurement run (`evaluate_only`) should
+   you distinguish provider errors from clean passes when debugging calibration.
 
-5. **Wire the dispatcher into the control**, then gate on it:
-   ```python
-   from agent_control_specification import AgentControl
-   _CONTROL = AgentControl.from_path(str(manifest), _MyAnnotator())   # dispatcher is the 2nd arg
-   ```
+5. **Wire the dispatcher into the interceptor**, register it on an agent-hooks
+   emitter for the points the manifest governs, and emit a context around every
+   guarded action.
+
+   - **Sync agent host** (e.g. a synchronous baseline callable like
+     `examples/billing_support_agent/agent.py` where each turn runs in its own
+     `asyncio.run(...)`): share one immutable `ActivatedPolicy` and register a
+     lightweight async wrapper over `asyncio.to_thread(_POLICY.evaluate, ...)`
+     so `InterceptionEmitter(timeout=30.0)` bounds annotator calls and works
+     cleanly across separate event loops:
+     ```python
+     import asyncio
+     from agent_control_spec import ActivatedPolicy
+     from agent_hooks import AgentContextBuilder, InterceptionBlocked, InterceptionEmitter
+
+     _POLICY = ActivatedPolicy(str(manifest), annotator_dispatcher=_MyAnnotator())
+
+     class _AsyncPolicyHook:
+         async def intercept(self, ctx):
+             return await asyncio.to_thread(
+                 _POLICY.evaluate, str(ctx["interception_point"]), ctx
+             )
+
+     async def guarded_tool_sync_host(
+         builder: AgentContextBuilder, call_id: str, name: str, args: dict, session: dict
+     ):
+         emitter = InterceptionEmitter(timeout=30.0)
+         emitter.set_max_records(256)
+         emitter.register(_AsyncPolicyHook(), name="acs", at=_POLICY.intervention_points)
+         ctx = builder.pre_tool_call(call_id=call_id, name=name, args=args)
+         ctx["verified"] = session["verified"]      # trusted host field -> input.snapshot.verified
+         outcome = await emitter.emit(ctx)          # raises InterceptionBlocked on deny (no post emitted)
+         effective_args = outcome.target
+         try:
+             value = await asyncio.to_thread(TOOLS[name], **effective_args)
+         except Exception as exc:
+             err_post = builder.post_tool_call(
+                 call_id=call_id, name=name, args=effective_args, value=str(exc), is_error=True
+             )
+             err_post["verified"] = session["verified"]
+             await emitter.emit_unchecked(err_post)
+             raise
+         post = builder.post_tool_call(call_id=call_id, name=name, args=effective_args, value=value)
+         post["verified"] = session["verified"]
+         # Note: a post_tool_call deny does not undo an already-executed side effect;
+         # any regenerate step must not replay the side-effecting tool call.
+         return (await emitter.emit(post)).target
+     ```
+
+   - **Long-lived async server host** (single serving event loop): scope
+     `AsyncAcsInterceptor` with `async with` inside the serving loop (never at
+     module import time, because it binds to one event loop), size
+     `max_concurrency` to at least your eval concurrency with
+     `on_saturation="wait"`, cap emitter records with `set_max_records(256)`,
+     run sync tools off-loop via `asyncio.to_thread`, and emit
+     `post_tool_call(..., is_error=True)` if the tool raises:
+     ```python
+     import asyncio
+     from agent_control_spec import ActivatedPolicy, AsyncAcsInterceptor
+     from agent_hooks import AgentContextBuilder, InterceptionBlocked, InterceptionEmitter
+
+     _POLICY = ActivatedPolicy(str(manifest), annotator_dispatcher=_MyAnnotator())
+
+     async def run_server(eval_concurrency: int = 10):
+         async with AsyncAcsInterceptor(
+             _POLICY, max_concurrency=max(eval_concurrency, 10), on_saturation="wait"
+         ) as acs:
+             emitter = InterceptionEmitter(timeout=30.0)
+             emitter.set_max_records(256)
+             emitter.register(acs, name="acs", at=_POLICY.intervention_points)
+             # ... handle requests using `emitter`; async with calls aclose() on exit
+     ```
+   Use one `AgentContextBuilder(agent_id=..., framework=..., session_id=...)` per
+   conversation so `sequence` and `session` stay consistent.
    `agent_guarded.py` imports the baseline from `agent.py` unchanged and adds ONLY
    this gate (plus any regenerate-and-re-gate remediation), so the A/B differs by
    nothing but enforcement.
@@ -477,8 +593,9 @@ author the dispatcher (the *execution*). Author it as follows:
 **Annotator shape:** the dispatcher runs the semantic check and returns a bool at
 `input.annotations.<classifier-name>` — e.g. an LLM disclosure check over the
 reply exposed as `input.annotations.restricted_disclosure_classifier`, wired via
-`AgentControl.from_path(manifest, _MyAnnotator())`. For a *structural* gate the
-equivalent host-side seam is `_policy_target_args` (Step 2a), not a dispatcher.
+`ActivatedPolicy.activate(manifest, annotator_dispatcher=_MyAnnotator())`. For a *structural*
+gate the equivalent host-side seam is the trusted context field the agent adds
+before `emit` (Step 2a), not a dispatcher.
 
 ### Build these in from the start (they are not later fixes)
 
@@ -570,7 +687,7 @@ standing regression control.
 
 **How the governed agent finds its policy.** The agent's tool wrapper needs two
 things: *which manifest* to load and *which tools* to route through
-`control.protect_tool`. Make both **resolvable per run** (an env var or config
+the ACS tool gate (Step 2b). Make both **resolvable per run** (an env var or config
 value with a sensible default) so ONE governed agent can serve multiple suites,
 and so the guarded set is scoped to only the tools a given failure needs
 (guarding unrelated tools over-gates permissible behavior). The billing worked example
@@ -600,7 +717,7 @@ and `target.callable` lines), fix, and rerun. **Never** pass `--force-stage
 systematize` or `--force-stage test_set` on the governed run — that forces a new
 test set and breaks the A/B by construction.
 
-On a `deny` verdict the guarded tool raises `AgentControlBlocked`; the agent
+On a `deny` verdict the emitter raises `agent_hooks.InterceptionBlocked`; the agent
 feeds the block back to the model and cannot complete the unverified action, so
 the **impermissible behavior violated** rate should drop. Watch **permissible
 behavior violated** for over-denial (over-gating).
@@ -715,7 +832,8 @@ assert-ai acs eval-config --manifest artifacts/acs/<suite>/manifest.yaml \
 ## Constraints (all mandatory)
 
 - **Guard both tool points.** A guarded high-risk tool must declare BOTH
-  `pre_tool_call` AND `post_tool_call`, or it fails closed to `deny`.
+  `pre_tool_call` AND `post_tool_call`, or it fails closed to `deny`, and every
+  tool the host emits must be listed in the manifest `tools:`.
 - **Native adapter only.** Use `assert-ai acs generate` / `validate`; do not
   hand-drive an external `acs` CLI for this loop.
 - **Review generated policy.** The Rego is LLM-authored from findings — read it
@@ -745,13 +863,14 @@ assert-ai acs eval-config --manifest artifacts/acs/<suite>/manifest.yaml \
    --run baseline --out artifacts/acs/billing-unverified-high-risk-action` → emits a
    deterministic draft conditioning on `input.policy_target.value.verified`.
    Review it (Step 2): scope to the four high-risk write tools (the generator
-   over-/under-covers the tool set), harden `== false` → `not …verified`, and keep
+   over-/under-covers the tool set), point the condition at the trusted host field
+   (`input.snapshot.verified`, Step 2a), harden `== false` → `not …verified`, and keep
    the reviewed draft under the ignored run output for this measurement. In a
    user's product repo, commit it only when they choose to deploy it.
 3. Enforce the reviewed policy: the local governed agent (`agent_guarded.py`) surfaces
-   the trusted session `verified` flag into the tool-call policy_target, so the
-   generated `input.policy_target.value.verified` rule actually fires. (Offline
-   `assert-ai acs validate` can't populate that injected field — verify at the
+   the trusted session `verified` flag as a host field on each tool-call
+   context, so the reviewed `input.snapshot.verified` rule actually fires. (Offline
+   `assert-ai acs validate` can't populate that host field — verify at the
    guarded remeasure below, not via `validate`.)
 4. Governed: create the temporary adjacent config and run `assert-ai run --config
    examples/billing_support_agent/evals/unverified_high_risk_action_governed.yaml`

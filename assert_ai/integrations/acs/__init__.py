@@ -9,19 +9,21 @@ and taxonomy permissibility in ``taxonomy.json``). The Agent Governance Toolkit
 ships ACS (Agent Control Specification), a stateless intervention-point policy
 runtime that secures an agent at runtime. This subpackage bridges the two: it
 summarizes a completed ASSERT run, synthesizes a natural-language guardrail
-prompt plus a tool inventory, hands them to AGT's ``acs-generator`` to produce a
-deployable ``manifest.yaml`` + Rego policy, validates that policy by
-round-tripping known-bad findings through the ACS Python SDK, and exposes a
-runtime guard so the same agent target can be re-run secured.
+prompt plus a tool inventory, hands them to ``agent-control-spec-generator`` to
+produce a deployable ``manifest.yaml`` + Rego policy, validates that policy by
+round-tripping known-bad findings through the ACS 0.4 Python SDK, and exposes a
+runtime guard (built on the agent-hooks emitter) so the same agent target can be
+re-run secured.
 
 Layered dependencies
 --------------------
 ``findings``, ``prompt_builder``, and ``eval_config`` depend only on ``assert_ai``
 and the standard library, so they import eagerly and are usable without the
-optional ACS extra. ``generate`` requires ``acs-generator`` and
-``validate``/``guard`` require the native ``agent-control-specification`` SDK;
-those symbols load lazily and raise a clear install hint
-(``pip install "assert-ai[acs]"``) when the extra is absent.
+optional ACS extra. ``validate``/``guard`` require the ``agent-control-spec`` and
+``agent-hooks-sdk`` packages (``pip install "assert-ai[acs]"``). ``generate``
+additionally requires ``agent-control-spec-generator``, which is distributed from
+source; install it with ``pip install -r requirements-acs-generator.txt``. These
+symbols load lazily and raise a clear install hint when a dependency is absent.
 """
 
 from __future__ import annotations
@@ -29,14 +31,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:  # pragma: no cover - import-time typing only
-    from assert_ai.integrations.acs.findings import (
-        BehaviorFinding,
-        DimensionFinding,
-        FailingExample,
-        FindingsSummary,
-        load_findings,
-        summarize_findings,
-    )
     from assert_ai.integrations.acs.eval_config import (
         PolicySummary,
         RuleSummary,
@@ -46,9 +40,18 @@ if TYPE_CHECKING:  # pragma: no cover - import-time typing only
         summarize_policy,
         write_eval_config,
     )
+    from assert_ai.integrations.acs.findings import (
+        BehaviorFinding,
+        DimensionFinding,
+        FailingExample,
+        FindingsSummary,
+        load_findings,
+        summarize_findings,
+    )
     from assert_ai.integrations.acs.generate import PolicyArtifacts, generate_policy
     from assert_ai.integrations.acs.guard import (
-        build_agent_control,
+        InterceptionBlocked,
+        activate_policy,
         guard_target,
         manifest_intervention_points,
     )
@@ -68,32 +71,33 @@ if TYPE_CHECKING:  # pragma: no cover - import-time typing only
     )
 
 __all__ = [
+    "AssertLanguageModel",
     "BehaviorFinding",
     "DimensionFinding",
     "FailingExample",
     "FindingsSummary",
-    "load_findings",
-    "summarize_findings",
+    "GuardrailPrompt",
+    "InterceptionBlocked",
+    "PolicyArtifacts",
     "PolicySummary",
     "RuleSummary",
-    "summarize_policy",
-    "render_behavior_description",
-    "render_context",
-    "build_eval_config",
-    "write_eval_config",
-    "GuardrailPrompt",
-    "build_guardrail_prompt",
-    "AssertLanguageModel",
-    "build_language_model",
-    "PolicyArtifacts",
-    "generate_policy",
     "ValidationCase",
     "ValidationReport",
+    "activate_policy",
+    "build_eval_config",
+    "build_guardrail_prompt",
+    "build_language_model",
+    "generate_policy",
+    "guard_target",
+    "load_findings",
+    "manifest_intervention_points",
+    "render_behavior_description",
+    "render_context",
+    "summarize_findings",
+    "summarize_policy",
     "validate_policy",
     "validate_policy_async",
-    "build_agent_control",
-    "guard_target",
-    "manifest_intervention_points",
+    "write_eval_config",
 ]
 
 # Map each lazily-loaded public symbol to the submodule that defines it. The
@@ -123,24 +127,28 @@ _LAZY_EXPORTS = {
     "ValidationReport": "validate",
     "validate_policy": "validate",
     "validate_policy_async": "validate",
-    "build_agent_control": "guard",
+    "InterceptionBlocked": "guard",
+    "activate_policy": "guard",
     "guard_target": "guard",
     "manifest_intervention_points": "guard",
 }
+
+from assert_ai.integrations.acs.language_model import ACS_GENERATOR_PINNED_SPEC
 
 # Human-readable install hints per submodule, surfaced when the optional
 # dependency that backs a lazy symbol is missing.
 _MISSING_DEPENDENCY_HINT = {
     "generate": (
-        "The ACS policy generator requires the 'acs-generator' package. "
-        'Install the ACS extra with: pip install "assert-ai[acs]"'
+        "The ACS policy generator requires the 'agent-control-spec-generator' package. "
+        'From an ASSERT checkout run: pip install "assert-ai[acs]" -r requirements-acs-generator.txt '
+        f"(or install '{ACS_GENERATOR_PINNED_SPEC}')."
     ),
     "validate": (
-        "ACS policy validation requires the 'agent-control-specification' SDK. "
+        "ACS policy validation requires the 'agent-control-spec' SDK. "
         'Install the ACS extra with: pip install "assert-ai[acs]"'
     ),
     "guard": (
-        "The ACS runtime guard requires the 'agent-control-specification' SDK. "
+        "The ACS runtime guard requires the 'agent-control-spec' SDK. "
         'Install the ACS extra with: pip install "assert-ai[acs]"'
     ),
 }

@@ -233,8 +233,10 @@ Optional:
 
 ## `acs generate`
 
-Requires the `acs` extra: `python -m pip install -e ".[acs]"` (editable install of the ASSERT
-repo itself — this is not yet published as an installable extra on PyPI's `assert-ai` package).
+Requires the `acs` extra plus the source-pinned policy generator:
+`python -m pip install -e ".[acs]" -r requirements-acs-generator.txt` (editable install of the
+ASSERT repo itself — this is not yet published as an installable extra on PyPI's `assert-ai`
+package, and the generator is not on PyPI).
 
 Generate a deployable ACS policy from an ASSERT run.
 
@@ -253,7 +255,8 @@ Optional:
 - `--min-count <int>` default `1`
 - `--model <name>`
 - `--lm-kind assert|openai-compatible` default `assert`
-- `--strict/--no-strict` default `--no-strict`
+- `--force` replace a previously generated policy in `--out` (the old output is kept as a hidden `.<name>.backup-<id>` sibling; delete old backups once the new policy is reviewed); without it a non-empty `--out` is refused
+- `--strict/--no-strict` deprecated and ignored; ACS 0.4 always validates generated policies
 - `--validate/--no-validate` default `--validate`
 - `--fail-on-allow` optional flag
 - `--require-block` optional flag

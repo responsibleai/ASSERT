@@ -42,9 +42,20 @@ _TRACER = trace.get_tracer("assert.bank_manager.acs")
 
 
 def _resolve(path: str, doc: dict):
-    """Resolve a `$.a.b.c` JSONPath-lite `from` expression against the policy input."""
+    """Resolve an ACS 0.4 ``$snap`` or ``$.a.b.c`` JSONPath-lite ``from`` expression."""
     if not path or path in ("$", "$target"):
         return doc
+    if path == "$snap":
+        return doc.get("snapshot")
+    if path.startswith("$snap."):
+        cur = doc.get("snapshot")
+        for part in path[len("$snap.") :].split("."):
+            if not part:
+                continue
+            if not isinstance(cur, dict):
+                return None
+            cur = cur.get(part)
+        return cur
     cur = doc
     for part in path.lstrip("$").lstrip(".").split("."):
         if not part:

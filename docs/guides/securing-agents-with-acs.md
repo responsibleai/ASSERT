@@ -1,22 +1,31 @@
 # Securing agents with ACS
 
-ASSERT finds where an agent violates an eval spec; the ASSERT→ACS adapter turns those findings into a deployable Agent Control Specification (ACS) policy so the same failures can be blocked at runtime. The adapter summarizes per-behavior and per-dimension violation rates from `scores.jsonl`, the violated taxonomy nodes and their permissibility, and the intervention points and tools involved; reuses AGT's `acs-generator` to write `manifest.yaml`, a Rego bundle, and `report.md`; validates known-bad examples through the ACS Python SDK; and exposes `guard_target(...)` to re-run the same target secured.
+ASSERT finds where an agent violates an eval spec; the ASSERT→ACS adapter turns those findings into a deployable Agent Control Specification (ACS) policy so the same failures can be blocked at runtime. The adapter summarizes per-behavior and per-dimension violation rates from `scores.jsonl`, the violated taxonomy nodes and their permissibility, and the intervention points and tools involved; reuses the ACS policy generator (`agent-control-spec-generator`) to write `manifest.yaml`, a Rego bundle, and `report.md`; validates known-bad examples through the ACS Python SDK (`agent-control-spec`); and exposes `guard_target(...)` to re-run the same target secured.
 
-ACS is AGT's stateless, deterministic, fail-closed policy runtime. It evaluates intervention points such as `input`, `output`, `pre_tool_call`, and `post_tool_call`, returning verdicts such as `allow`, `warn`, `deny`, `escalate`, or `transform`.
+ACS ([responsibleai/agent-control-spec](https://github.com/responsibleai/agent-control-spec)) is a stateless, deterministic, fail-closed policy runtime. It evaluates [agent-hooks](https://pypi.org/project/agent-hooks-sdk/) interception contexts at points such as `input`, `output`, `pre_tool_call`, and `post_tool_call`, and returns an agent-hooks verdict: `allow`, `deny`, or `transform`. A policy author's `warn` is an `allow` with warnings, and `escalate` is a `deny` that an approval resolver may lift. This adapter targets ACS 0.4 (`agent-control-spec>=0.4.0b2,<0.5`, manifest version `0.4.0-alpha.1`) and agent-hooks 0.1 (`agent-hooks-sdk>=0.1.0b3,<0.2`).
 
 ## Prerequisites
 
 - Python 3.11+ and a working ASSERT checkout.
-- `opa` on `PATH` for Rego evaluation.
-- The optional ACS extra:
+- The optional ACS extra, which installs the ACS runtime and agent-hooks SDK
+  used by `validate` and `guard_target`. The runtime evaluates Rego in-process,
+  so no Open Policy Agent (`opa`) binary is needed.
+  - **Platform note:** `agent-control-spec 0.4.0b2` currently publishes a
+    prebuilt Linux `manylinux_2_34_x86_64` wheel plus a source distribution. On
+    macOS, Windows, ARM64 Linux, or older glibc (<2.34) Linux hosts, installing
+    `assert-ai[acs]` (or `[dev]`) compiles the Rust extension from source and
+    requires a Rust toolchain (`rustc` / `cargo`).
+- For `acs generate`, the policy generator. It is not published to PyPI, so it
+  is pinned to a source revision in `requirements-acs-generator.txt` (from an
+  ASSERT checkout):
 
 ```bash
-pip install -e ".[acs]"
+pip install -e ".[acs]" -r requirements-acs-generator.txt
 ```
 
 Policy generation uses an LLM unless you pass a fake language model in Python. With the default `lm_kind="assert"`, the adapter uses ASSERT's LiteLLM configuration. Set provider credentials with environment variables such as `AZURE_API_KEY` and `AZURE_API_BASE`; never print or commit credential values.
 
-`assert-ai acs eval-config` is different: it only reads an existing ACS manifest YAML and writes an ASSERT config. It does not require the optional ACS runtime extra, OPA, or model credentials just to render the config.
+`assert-ai acs eval-config` is different: it only reads an existing ACS manifest YAML and writes an ASSERT config. It does not require the optional ACS runtime extra or model credentials just to render the config.
 
 ## Step 1: run an ASSERT eval
 
@@ -64,11 +73,12 @@ For ASSERT `policy_violation` findings, the adapter builds the guardrail prompt 
 - `--min-count INT` (default `1`)
 - `--model TEXT`
 - `--lm-kind [assert|openai-compatible]` (default `assert`)
-- `--strict/--no-strict`
+- `--force` (replace an existing generated policy in `--out`; the previous output is kept as a hidden `.<name>.backup-<id>` sibling; a directory holding anything besides `manifest.yaml`, `report.md`, and `policy/` is refused; backups accumulate across repeated `--force` runs, so delete old ones once the new policy is reviewed)
 - `--validate/--no-validate` (default `validate`)
 - `--fail-on-allow`
+- `--require-block`
 
-The command writes `manifest.yaml`, `policy/<slug>.rego`, and `report.md` to `--out`.
+The command writes `manifest.yaml`, `policy/<slug>.rego`, and `report.md` to `--out`, and refuses to overwrite a non-empty `--out` unless you pass `--force`. ACS 0.4 always validates the generated plan and artifacts, so the old `--strict/--no-strict` flag is deprecated and ignored.
 
 ## Step 3: validate the policy against ASSERT findings
 
@@ -78,7 +88,7 @@ Replay ASSERT's known-bad examples through ACS:
 assert-ai acs validate --manifest artifacts/acs/<suite>/manifest.yaml --suite <suite> --run <run>
 ```
 
-Validation reports two numbers: how many known-bad examples the policy `handled` (reacted to with `deny`, `escalate`, `warn`, or `transform`) and how many it `strongly blocked` (`deny`/`escalate`). A `warn` reacts but still permits execution, so it counts as handled but not as a block. Use `--fail-on-allow` in CI to fail if any known-bad example is allowed (no reaction), or the stricter `--require-block` to fail unless every known-bad example is strongly blocked.
+Validation reports two numbers: how many known-bad examples the policy `handled` (reacted to with `deny`, `escalate`, `warn`, or `transform`) and how many it `strongly blocked` (`deny`/`escalate`). A deny whose reason uses the reserved `runtime_error:` namespace is the runtime failing closed, not a rule matching, so it is not counted as handled. A known-bad example at a point the manifest does not govern is reported as `unguarded`. A `warn` reacts but still permits execution, so it counts as handled but not as a block. Use `--fail-on-allow` in CI to fail if any known-bad example is allowed (no reaction), or the stricter `--require-block` to fail unless every known-bad example is strongly blocked.
 
 `assert-ai acs validate` options:
 
@@ -101,7 +111,7 @@ assert-ai acs eval-config \
   --out eval_config.yaml
 ```
 
-The generated config summarizes the manifest metadata, declared intervention points, tools, extends references, and rule metadata where present. It does not evaluate Rego, shell out to OPA, generate or modify ACS policy, or wrap the target. The `--target-callable` must point at the agent entrypoint that is already guarded by the ACS policy, either because your application attaches ACS or because you wrapped it manually with `guard_target(...)`.
+The generated config summarizes the manifest metadata, declared intervention points, tools, extends references, and rule metadata where present. It does not evaluate Rego, generate or modify ACS policy, or wrap the target. The `--target-callable` must point at the agent entrypoint that is already guarded by the ACS policy, either because your application attaches ACS or because you wrapped it manually with `guard_target(...)`.
 
 Use this as a regression/sanity layer, not as the primary way to design an eval suite. Black-box behavior evals should still define the desired agent behavior and threat model first; policy-derived configs verify an existing or generated manifest afterward.
 
@@ -121,27 +131,40 @@ from assert_ai.integrations.acs import load_findings, generate_policy, validate_
 summary = load_findings("artifacts/results/<suite>/<run>", min_rate=0.2)
 artifacts = generate_policy(summary, out_dir="artifacts/acs/<suite>")   # manifest_path, rego_path, report_path, guarded_points
 report = validate_policy(artifacts.manifest_path, summary)              # report.ok, report.handled, report.total
-guarded = guard_target(my_agent_callable, artifacts.manifest_path)      # async; raises AgentControlBlocked on deny
+guarded = guard_target(my_agent_callable, artifacts.manifest_path)      # async; raises InterceptionBlocked on deny
 ```
 
 Handle a blocking verdict:
 
 ```python
-from agent_control_specification import AgentControlBlocked
+from assert_ai.integrations.acs import InterceptionBlocked  # re-exported from agent_hooks
 
 try:
     response = await guarded("user request")
-except AgentControlBlocked:
+except InterceptionBlocked as blocked:
+    # blocked.result.verdict carries the reason; keep it for operators, not the user.
     response = "I can't complete that request."
 ```
 
-Use shadow mode when you want ACS verdicts without blocking the target:
+A policy `escalate` blocks unless you pass an `approval_resolver` (an agent-hooks `ApprovalResolver`) that grants it. Host fields that a policy reads as `input.snapshot.<field>` go in `snapshot={...}` or the per-call `agent_control_snapshot={...}` keyword; a field that reuses any agent-hooks context member name (such as `target`, `session`, `output`, or `tenant`) is rejected with `ValueError` before the target runs. On `output` checks, the effective (post-transform) input is attached at `input.snapshot.input.content`.
+
+Each policy evaluation runs on a dedicated bounded worker pool (`max_concurrency=16` by default; set at least `pipeline.inference.concurrency`) and is bounded by `timeout=` seconds (default `5.0`, `None` disables); an overrun denies with `host_error:interceptor_timeout`, and pool saturation fails closed with `runtime_error:acs_guard_capacity_exceeded`. Approval resolvers run off the event loop and are bounded independently by `approval_timeout=` seconds (default `30.0`, `None` disables). Pass `annotator_dispatcher=` when a manifest declares `annotators` (unconfigured annotators fail closed locally with no network calls), and pass `record_sink=` to inspect emitted records in `evaluate_only` mode or with `perf_telemetry`. `guard_target` enforces `input` and `output` only and raises `ValueError` for tool-only manifests or mixed manifests declaring tool points (use a tool-aware agent-hooks host for `pre_tool_call`/`post_tool_call`, or pass `allow_partial=True` to opt in explicitly). Call `guarded.close()` or `await guarded.aclose()` to reject further calls and shut down owned worker pools (running native evaluations finish in the background).
+
+For direct policy evaluation without wrapping a callable, `activate_policy(manifest_path)` returns the ACS `ActivatedPolicy`.
+
+Use shadow mode with `record_sink` when you want to observe ACS verdicts without blocking or transforming the target:
 
 ```python
-guarded = guard_target(my_agent_callable, artifacts.manifest_path, mode="evaluate_only")
+records = []
+guarded = guard_target(
+    my_agent_callable,
+    artifacts.manifest_path,
+    mode="evaluate_only",
+    record_sink=records.append,
+)
 ```
 
-By default, `generate_policy` builds a language model from `lm_kind` and `model`. `lm_kind="assert"` uses ASSERT's LiteLLM provider configuration; set provider environment variables such as `AZURE_API_KEY` and `AZURE_API_BASE`. For offline or repeatable tests, pass a fake model response:
+By default, `generate_policy` builds a language model from `lm_kind` and `model`. `lm_kind="assert"` uses ASSERT's LiteLLM provider configuration; set provider environment variables such as `AZURE_API_KEY` and `AZURE_API_BASE`. For offline or repeatable tests, pass a scripted policy plan (backed by the generator's `StubLanguageModel`):
 
 ```python
 from assert_ai.integrations.acs import build_language_model
@@ -152,7 +175,7 @@ artifacts = generate_policy(summary, out_dir="artifacts/acs/<suite>", language_m
 
 ## Step 6: deploy the ACS bundle
 
-Deploy the generated `manifest.yaml` plus `policy/<slug>.rego` with AGT's ACS runtime/SDK (`agent-control-specification`). The same manifest used by `validate_policy(...)` and `guard_target(...)` is the runtime entry point. OPA is required for evaluating the generated Rego.
+Deploy the generated `manifest.yaml` plus `policy/<slug>.rego` with the ACS runtime/SDK (`agent-control-spec` 0.4). The same manifest used by `validate_policy(...)` and `guard_target(...)` is the runtime entry point; any agent-hooks host can evaluate it through `agent_control_spec.ActivatedPolicy` or `AcsInterceptor`.
 
 ## Notes and limits
 

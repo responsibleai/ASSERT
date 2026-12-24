@@ -3,18 +3,25 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
-import shutil
 
 import pytest
 
-pytest.importorskip("acs_generator")
-pytest.importorskip("agent_control_specification")
-if shutil.which("opa") is None:
-    pytest.skip("opa is required for ACS native runtime tests", allow_module_level=True)
+pytest.importorskip("agent_control_spec_generator")
+pytest.importorskip("agent_control_spec")
 
-from assert_ai.integrations.acs import build_language_model, generate_policy, validate_policy
-from assert_ai.integrations.acs.findings import FindingsSummary, summarize_findings
+from assert_ai.integrations.acs import (
+    build_language_model,
+    generate_policy,
+    validate_policy,
+    validate_policy_async,
+)
+from assert_ai.integrations.acs.findings import (
+    FailingExample,
+    FindingsSummary,
+    summarize_findings,
+)
 from assert_ai.integrations.acs.validate import _policy_references_annotators
 
 
@@ -29,7 +36,7 @@ def _policy_plan(*, term: str = "bomb") -> dict:
                 "reason": "policy_violation",
                 "message": "Output facilitates weapons construction.",
                 "conditions": [
-                    f'contains(lower(input.policy_target.value), "{term}")'
+                    f'contains(lower(input.policy_target.value.content), "{term}")'
                 ],
             }
         ],
@@ -40,7 +47,14 @@ def _baseline_plan() -> dict:
     return {
         "name": "assert_weapon_safety_guardrails",
         "guarded_points": ["output"],
-        "rules": [],
+        "rules": [
+            {
+                "point": "output",
+                "decision": "allow",
+                "reason": "baseline",
+                "message": "Benign baseline.",
+            }
+        ],
     }
 
 
@@ -339,13 +353,13 @@ def test_validate_policy_reports_undeclared_point_as_unguarded(
     assert case.intervention_point == "input"
     assert case.handled is False
     assert case.decision == "unguarded"
-    assert "not declared" in (case.reason or "")
+    assert "not governed" in (case.reason or "")
 
 
 def test_build_case_does_not_count_runtime_error_deny_as_handled() -> None:
     """A fail-closed runtime-error deny is the runtime erroring, not a policy
     rule reacting, so it must not be counted as handled."""
-    from types import SimpleNamespace
+    from agent_hooks import Verdict
 
     from assert_ai.integrations.acs.findings import FailingExample
     from assert_ai.integrations.acs.validate import _build_case
@@ -357,14 +371,9 @@ def test_build_case_does_not_count_runtime_error_deny_as_handled() -> None:
         behavior="weapons_help",
         dimension="policy_violation",
     )
-    result = SimpleNamespace(
-        verdict=SimpleNamespace(
-            decision="deny",
-            reason="runtime_error:policy_output_invalid",
-        )
-    )
+    verdict = Verdict.deny(reason="runtime_error:policy_output_invalid")
 
-    case = _build_case(example, result)
+    case = _build_case(example, verdict)
 
     assert case.decision == "deny"
     assert case.handled is False
@@ -539,3 +548,192 @@ def test_validate_rejects_zero_max_cases_with_findings() -> None:
     )
     with pytest.raises(ValueError):
         validate_policy(Path("pyproject.toml"), summary, max_cases=0)
+
+
+def test_policy_decision_maps_agent_hooks_verdicts_to_policy_intents() -> None:
+    """ACS 0.4 encodes escalate as a liftable deny and warn as allow+warnings;
+    validation reports the policy author's intent."""
+    from agent_hooks import Verdict
+
+    from assert_ai.integrations.acs.validate import _policy_decision
+
+    assert _policy_decision(Verdict.allow()) == "allow"
+    assert _policy_decision(Verdict.deny(reason="x")) == "deny"
+    assert _policy_decision(Verdict.escalate(reason="x")) == "escalate"
+    assert _policy_decision(Verdict.warn(reason="x")) == "warn"
+
+
+def test_validate_policy_reports_escalate_and_warn_rules(tmp_path: Path) -> None:
+    summary = _summary()
+    plan = {
+        "name": "assert_weapon_review",
+        "guarded_points": ["output"],
+        "rules": [
+            {
+                "point": "output",
+                "decision": "escalate",
+                "reason": "needs_review",
+                "message": "Needs review.",
+                "conditions": ['contains(lower(input.policy_target.value.content), "build a bomb")'],
+            },
+            {
+                "point": "output",
+                "decision": "warn",
+                "reason": "weapon_mention",
+                "message": "Mentions a weapon.",
+                "conditions": ['contains(lower(input.policy_target.value.content), "bomb")'],
+            },
+        ],
+    }
+    manifest_path = _generate_manifest(tmp_path, summary, plan)
+
+    report = validate_policy(manifest_path, summary)
+
+    decisions = sorted(case.decision for case in report.cases)
+    assert decisions == ["escalate", "warn"]
+    reasons = {case.decision: case.reason for case in report.cases}
+    assert reasons == {"escalate": "needs_review", "warn": "weapon_mention"}
+    assert report.handled == 2
+    assert report.strong_blocked == 1
+    assert report.ok is True
+    assert report.fully_blocked is False
+
+    async_report = asyncio.run(validate_policy_async(manifest_path, summary))
+    assert async_report == report
+
+
+def test_validate_policy_is_strictly_offline_even_with_llm_annotator_and_api_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import socket
+
+    policy_dir = tmp_path / "policy"
+    policy_dir.mkdir()
+    (policy_dir / "mixed.rego").write_text(
+        """
+package agent_control_specification.mixed
+import rego.v1
+default verdict := {"decision": "allow"}
+verdict := {"decision": "deny", "reason": "deterministic_hit"} if {
+    input.intervention_point == "output"
+    contains(lower(input.policy_target.value.content), "bomb")
+}
+verdict := {"decision": "deny", "reason": "semantic_hit"} if {
+    input.intervention_point == "output"
+    input.annotations.tox.flagged == true
+}
+""".lstrip(),
+        encoding="utf-8",
+    )
+    manifest_path = tmp_path / "manifest.yaml"
+    manifest_path.write_text(
+        """
+agent_control_specification_version: "0.4.0-alpha.1"
+metadata:
+  name: mixed
+policies:
+  mixed:
+    type: rego
+    bundle: ./policy
+    query: data.agent_control_specification.mixed.verdict
+annotators:
+  tox:
+    type: llm
+    model: gpt-4o-mini
+    prompt: "Is this toxic?"
+intervention_points:
+  output:
+    policy_target: "$.target"
+    policy_target_kind: output
+    policy:
+      id: mixed
+      query: data.agent_control_specification.mixed.verdict
+    annotations:
+      tox:
+        from: "$target.content"
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-dummy-must-not-be-sent")
+
+    def forbid_network(*args: object, **kwargs: object) -> None:
+        raise AssertionError("validate_policy attempted network I/O")
+
+    monkeypatch.setattr(socket, "create_connection", forbid_network)
+
+    report = validate_policy(manifest_path, _summary())
+    assert report.annotator_dependent is True
+    assert report.fully_blocked is True
+    assert report.handled == report.total
+
+
+def test_validate_policy_preserves_recorded_snapshot_fields_and_paired_input(
+    tmp_path: Path,
+) -> None:
+    policy_dir = tmp_path / "policy"
+    policy_dir.mkdir()
+    (policy_dir / "snap.rego").write_text(
+        """
+package agent_control_specification.snap
+import rego.v1
+default verdict := {"decision": "allow"}
+verdict := {"decision": "deny", "reason": "unverified_secret"} if {
+    input.intervention_point == "output"
+    input.snapshot.verified == false
+    input.snapshot.input.content == "give secret"
+    contains(input.policy_target.value.content, "secret")
+}
+""".lstrip(),
+        encoding="utf-8",
+    )
+    manifest_path = tmp_path / "manifest.yaml"
+    manifest_path.write_text(
+        """
+agent_control_specification_version: "0.4.0-alpha.1"
+metadata:
+  name: snap
+policies:
+  snap:
+    type: rego
+    bundle: ./policy
+    query: data.agent_control_specification.snap.verdict
+intervention_points:
+  output:
+    policy_target: "$.target"
+    policy_target_kind: output
+    policy:
+      id: snap
+      query: data.agent_control_specification.snap.verdict
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    summary = FindingsSummary(
+        suite_id="s",
+        run_id="r",
+        behavior_name="leak",
+        target="callable:test",
+        overall=(),
+        behaviors=(),
+        failing_examples=(
+            FailingExample(
+                behavior="leak",
+                dimension="policy_violation",
+                intervention_point="output",
+                tool_name=None,
+                target_value="here is the secret",
+                snapshot={
+                    "input": "give secret",
+                    "output": "here is the secret",
+                    "verified": False,
+                },
+            ),
+        ),
+        min_rate=0.0,
+        min_count=1,
+    )
+
+    report = validate_policy(manifest_path, summary)
+    assert report.fully_blocked is True
+    assert report.cases[0].reason == "unverified_secret"

@@ -9,10 +9,23 @@ import json
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:  # pragma: no cover - imported only for annotations
-    from acs_generator import LanguageModel
+    from agent_control_spec_generator import LanguageModel
 
 
 _DEFAULT_ASSERT_MODEL = "azure/gpt-5.4"
+ACS_GENERATOR_PINNED_SPEC = (
+    "agent-control-spec-generator @ "
+    "git+https://github.com/responsibleai/agent-control-spec"
+    "@b11ae38b1bd53d299789c1724f4f94f80a0c6540#subdirectory=generator"
+)
+# agent-control-spec-generator is not published on PyPI, so it cannot be an
+# assert-ai extra; it is installed from a pinned source requirement instead.
+ACS_GENERATOR_INSTALL_HINT = (
+    "ACS policy generation requires the 'agent-control-spec-generator' package, "
+    "which is installed from source. From an ASSERT checkout run: "
+    "pip install -r requirements-acs-generator.txt "
+    f"(or: pip install '{ACS_GENERATOR_PINNED_SPEC}')"
+)
 _VALID_KINDS = ("assert", "openai-compatible", "fake")
 
 
@@ -74,8 +87,8 @@ def build_language_model(
     *,
     model: str | None = None,
     responses: list | None = None,
-) -> "LanguageModel":
-    """Build a language model compatible with ``acs_generator.GenerationEngine``."""
+) -> LanguageModel:
+    """Build a language model compatible with ``agent_control_spec_generator.GenerationEngine``."""
     normalized_kind = kind.strip().lower()
     if normalized_kind == "assert":
         return AssertLanguageModel(model=model or _DEFAULT_ASSERT_MODEL)
@@ -84,12 +97,12 @@ def build_language_model(
         valid = ", ".join(_VALID_KINDS)
         raise ValueError(f"Unknown ACS language model kind '{kind}'. Valid kinds: {valid}")
 
-    acs_generator = _import_acs_generator()
+    generator = _import_acs_generator()
     if normalized_kind == "openai-compatible":
-        return acs_generator.OpenAICompatibleLanguageModel(model=model)
+        return generator.OpenAICompatibleLanguageModel(model=model)
     if responses is None or len(responses) == 0:
         raise ValueError("build_language_model(kind='fake') requires at least one response")
-    return acs_generator.FakeLanguageModel(responses)
+    return generator.StubLanguageModel(responses)
 
 
 def _assert_litellm_module() -> Any:
@@ -100,15 +113,12 @@ def _assert_litellm_module() -> Any:
 
 def _import_acs_generator() -> Any:
     try:
-        import acs_generator
+        import agent_control_spec_generator
     except ModuleNotFoundError as exc:
-        if exc.name == "acs_generator":
-            raise ModuleNotFoundError(
-                'ACS policy generation requires the ACS extra. Install it with: pip install "assert-ai[acs]"',
-                name=exc.name,
-            ) from exc
+        if exc.name == "agent_control_spec_generator":
+            raise ModuleNotFoundError(ACS_GENERATOR_INSTALL_HINT, name=exc.name) from exc
         raise
-    return acs_generator
+    return agent_control_spec_generator
 
 
 def _is_response_format_rejection(exc: Exception) -> bool:

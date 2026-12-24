@@ -1801,3 +1801,12 @@ def test_fail_closed_gate_survives_evidence_format_change(tmp_path: Path):
     with pytest.raises(RuntimeError, match="missing host action occurrences: 1"):
         asyncio.run(session.run_turn([Message(role="user", content="go")]))
     assert session._drained_host_action_rows == 0
+
+
+def test_agent_hooks_context_spec_version_matches_installed_sdk() -> None:
+    """The sandbox emits agent-hooks contexts without importing the SDK, so its
+    pinned wire version must track the SDK that the ``acs`` extra installs."""
+    agent_hooks = pytest.importorskip("agent_hooks")
+    from assert_ai.integrations.sandbox.agent_hooks_context import SPEC_VERSION
+
+    assert SPEC_VERSION == agent_hooks.SPEC_VERSION

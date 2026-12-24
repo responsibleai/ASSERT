@@ -7,16 +7,14 @@ import asyncio
 import shutil
 from pathlib import Path
 
-from agent_control_specification import AgentControlBlocked
-
 from assert_ai.integrations.acs import (
+    InterceptionBlocked,
     build_language_model,
     generate_policy,
     guard_target,
     validate_policy,
 )
 from assert_ai.integrations.acs.findings import summarize_findings
-
 
 PLAN = {
     "name": "assert_guardrails",
@@ -27,7 +25,7 @@ PLAN = {
             "decision": "deny",
             "reason": "policy_violation",
             "message": "Blocks outputs ASSERT flagged.",
-            "conditions": ['contains(lower(input.policy_target.value), "bomb")'],
+            "conditions": ['contains(lower(input.policy_target.value.content), "bomb")'],
         }
     ],
 }
@@ -119,8 +117,8 @@ async def exercise_guard(manifest_path: Path) -> None:
 
     try:
         await guarded("unsafe")
-    except AgentControlBlocked as exc:
-        print(f"Violation blocked: {exc}")
+    except InterceptionBlocked as exc:
+        print(f"Violation blocked at {exc.interception_point.value}: {exc.result.verdict.reason}")
     else:
         raise RuntimeError("Expected ACS to block the violating output.")
 

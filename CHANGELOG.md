@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** the optional `acs` extra now targets Agent Control Spec 0.4 (`agent-control-spec>=0.4.0b2,<0.5`) and agent-hooks 0.1 (`agent-hooks-sdk>=0.1.0b3,<0.2`). ACS evaluates Rego in process, so the ASSERT guard and `assert-ai acs validate` no longer need an `opa` binary. The policy generator is not on PyPI; `assert-ai acs generate` needs `python -m pip install -r requirements-acs-generator.txt`, pinned to the generator's 0.4.0-beta.2 source revision. Migration:
+  - `build_agent_control(...)` is replaced by `activate_policy(...)`, which returns an `agent_control_spec.ActivatedPolicy`; `perf_telemetry` is now a string (`"off"`, `"external"`, or `"full"`).
+  - `guard_target(...)` raises `agent_hooks.InterceptionBlocked` (re-exported from `assert_ai.integrations.acs`) instead of `AgentControlBlocked`, and accepts an optional agent-hooks `approval_resolver` for `escalate` verdicts. Snapshot fields that would replace an agent-hooks context member are rejected with `ValueError`.
+  - Policies read guarded text as `input.policy_target.value.content` at the `input` and `output` points, and host snapshot fields as `input.snapshot.<field>`.
+  - ACS manifests must declare `agent_control_specification_version: "0.4.0-alpha.1"` and use `policy_target: "$.target"`; the bank-manager example manifests are migrated.
+  - `assert-ai acs generate` refuses a non-empty `--out` unless you pass the new `--force` flag, which keeps the previous output as a hidden backup. `--strict/--no-strict` is deprecated and ignored.
 - **Breaking:** the optional `phoenix` extra now requires Phoenix 19.17.0 or later within the existing `<19.18.0` compatibility range. Phoenix 15's pinned Strawberry version cannot import with GraphQL Core 3.3; Phoenix 19.17 supports both GraphQL Core 3.2 and 3.3. Upgrade with `python -m pip install --upgrade "assert-ai[phoenix]"`; ASSERT no longer caps GraphQL Core globally. Compatibility CI covers both GraphQL Core versions with minimum and current allowed Phoenix/client dependencies.
 
 ### Fixed
