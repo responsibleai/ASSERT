@@ -89,7 +89,9 @@ jobs:
         run: npm ci --prefix viewer
 
       - name: Install pinned native ACS runtime
-        run: python -m pip install -e ".[acs]"
+        # The [acs] extra pins agent-control-spec 0.4 and agent-hooks-sdk 0.1;
+        # the policy generator is not on PyPI and is pinned to a source commit.
+        run: python -m pip install -e ".[acs]" -r requirements-acs-generator.txt
 
       - name: Install bank support example dependencies
         # examples/bank_manager_agent_control/{agent_tier_authz,coercion_agent,

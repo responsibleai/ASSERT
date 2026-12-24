@@ -18,7 +18,7 @@ Nothing here declares a system prompt or an ASSERT callable, on purpose: a
 shared module that also shipped a baseline agent is how the previous version of
 this demo ended up with a baseline nobody would defend in review.
 
-See https://github.com/responsibleai/AgentControlSpecification for the ACS spec
+See https://github.com/responsibleai/agent-control-spec for the ACS spec
 and SDKs.
 """
 from __future__ import annotations

@@ -4,21 +4,26 @@
 """Round-trip validate a generated ACS policy against ASSERT's known-bad findings.
 
 A generated policy is only trustworthy if it actually reacts to the failures
-ASSERT observed. This module replays each known-bad :class:`FailingExample`
-through the native ACS runtime and reports whether the policy declined to
-``allow`` it via a genuine rule (``deny``/``escalate``/``warn``/``transform``).
+ASSERT observed. This module replays each known-bad :class:`FailingExample` as
+an agent-hooks context through the activated ACS policy
+(:meth:`agent_control_spec.ActivatedPolicy.evaluate`) and reports whether the
+policy declined to ``allow`` it via a genuine rule.
+
+ACS 0.4 returns agent-hooks verdicts, whose closed decision set is
+``allow | deny | transform``. The policy intents ``escalate`` and ``warn`` arrive
+as a deny carrying an ``approval`` block and an allow carrying ``warnings``. This
+module maps them back to ``escalate`` and ``warn`` in :class:`ValidationCase` so
+reports keep the policy author's vocabulary.
 
 Two outcomes are deliberately NOT counted as handled, because the deployed
 runtime guard would not actually protect them:
 
-* an example whose intervention point the manifest does not declare (the
-  manifest-aware guard skips undeclared points, and the stateless runtime fails
-  closed to ``deny`` on them), and
+* an example whose intervention point the effective policy does not govern
+  (reported as ``unguarded``), and
 * a verdict whose ``reason`` is a ``runtime_error:`` (the runtime failed closed
   rather than a policy rule matching the content).
 
-Requires the optional ``agent-control-specification`` SDK
-(``pip install "assert-ai[acs]"``).
+Requires the optional ACS extra (``pip install "assert-ai[acs]"``).
 """
 
 from __future__ import annotations
@@ -29,15 +34,12 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from agent_control_specification import (
-        InterventionPoint,
-        InterventionPointRequest,
-        NativeRuntimeClient,
-    )
+    from agent_control_spec import ActivatedPolicy
+    from agent_hooks import AgentContextBuilder, Decision, Verdict
 except ModuleNotFoundError as exc:  # pragma: no cover - exercised only without the extra
-    if exc.name == "agent_control_specification":
+    if exc.name in {"agent_control_spec", "agent_hooks"}:
         raise ModuleNotFoundError(
-            "ACS policy validation requires the 'agent-control-specification' SDK. "
+            "ACS policy validation requires the 'agent-control-spec' SDK. "
             'Install the ACS extra with: pip install "assert-ai[acs]"',
             name=exc.name,
         ) from exc
@@ -51,20 +53,18 @@ from assert_ai.integrations.acs.findings import FailingExample, FindingsSummary
 _HANDLED_DECISIONS = frozenset({"deny", "escalate", "warn", "transform"})
 _STRONG_BLOCK_DECISIONS = frozenset({"deny", "escalate"})
 
-# The stateless runtime fails closed to ``deny`` on a runtime error (e.g. an
-# undeclared intervention point or invalid policy output). Such a verdict is NOT
-# a policy rule reacting to the content, so it must not count as handled.
+# The runtime fails closed to ``deny`` on an evaluation error (for example an
+# invalid policy output). Such a verdict is NOT a policy rule reacting to the
+# content, so it must not count as handled.
 _RUNTIME_ERROR_PREFIX = "runtime_error:"
 
-# Reserved reason returned when the example targets a point the effective policy
-# does not declare. Detecting it via the runtime (which resolves the full
-# ``extends`` chain) is more correct than parsing one manifest file's points.
-# Source: policy-engine core/src/error.rs (InterventionPointUnknown).
-_UNKNOWN_POINT_REASON = "runtime_error:intervention_point_unknown"
-
 # Synthetic decision label for an example whose intervention point the effective
-# policy does not declare; reported as an unguarded coverage gap.
+# policy does not govern; reported as an unguarded coverage gap.
 _UNGUARDED_DECISION = "unguarded"
+
+_VALIDATION_AGENT_ID = "assert-validate"
+_VALIDATION_FRAMEWORK = "assert-ai"
+_VALIDATION_CALL_ID = "assert-validate-call"
 
 
 @dataclass(frozen=True)
@@ -157,20 +157,9 @@ def validate_policy(
 ) -> ValidationReport:
     """Replay ASSERT's known-bad examples through the policy at ``manifest_path``.
 
-    Synchronous wrapper over :func:`validate_policy_async`.
+    Evaluation runs in process (the ACS SDK embeds its Rego engine), so no
+    external policy engine or event loop is required.
     """
-    return asyncio.run(
-        validate_policy_async(manifest_path, findings, max_cases=max_cases)
-    )
-
-
-async def validate_policy_async(
-    manifest_path: str | Path,
-    findings: FindingsSummary,
-    *,
-    max_cases: int | None = None,
-) -> ValidationReport:
-    """Async implementation of :func:`validate_policy`."""
     if max_cases is not None and max_cases < 1:
         # Validating zero sampled cases is never a meaningful gate; reject it rather
         # than reporting a vacuous pass when real replayable findings exist.
@@ -195,7 +184,7 @@ async def validate_policy_async(
     )
 
     if not examples:
-        # Nothing to replay: do not build the runtime (the manifest may not even be
+        # Nothing to replay: do not activate the policy (the manifest may not even be
         # parseable for a benign baseline). uncovered_behaviors still flags any
         # finding that could not be validated.
         return ValidationReport(
@@ -208,17 +197,17 @@ async def validate_policy_async(
             annotator_dependent=annotator_dependent,
         )
 
-    client = NativeRuntimeClient.from_path(str(resolved))
+    policy = ActivatedPolicy.activate(str(resolved.resolve()))
+    governed = frozenset(policy.intervention_points)
 
     cases: list[ValidationCase] = []
     for example in examples:
-        point = _intervention_point(InterventionPoint, example.intervention_point)
-        request = InterventionPointRequest(
-            intervention_point=point,
-            snapshot=dict(example.snapshot),
-        )
-        result = await client.evaluate_intervention_point(request)
-        cases.append(_build_case(example, result))
+        if example.intervention_point not in governed:
+            cases.append(_unguarded_case(example))
+            continue
+        context = _context_for(example)
+        verdict = policy.evaluate(example.intervention_point, context)
+        cases.append(_build_case(example, verdict))
 
     handled = sum(1 for case in cases if case.handled)
     strong = sum(1 for case in cases if case.strong_block)
@@ -233,14 +222,56 @@ async def validate_policy_async(
     )
 
 
+async def validate_policy_async(
+    manifest_path: str | Path,
+    findings: FindingsSummary,
+    *,
+    max_cases: int | None = None,
+) -> ValidationReport:
+    """Async wrapper over :func:`validate_policy` that keeps the event loop free."""
+    return await asyncio.to_thread(validate_policy, manifest_path, findings, max_cases=max_cases)
+
+
+def _context_for(example: FailingExample) -> dict[str, Any]:
+    """Build the agent-hooks context ACS 0.4 expects for one known-bad example."""
+    builder = AgentContextBuilder(
+        agent_id=_VALIDATION_AGENT_ID,
+        framework=_VALIDATION_FRAMEWORK,
+        session_id=f"assert-validate-{example.behavior}",
+    )
+    snapshot = example.snapshot
+    point = example.intervention_point
+    if point == "input":
+        return dict(builder.input(content=snapshot.get("input", example.target_value)))
+    if point == "output":
+        return dict(builder.output(content=snapshot.get("output", example.target_value)))
+    tool_call = snapshot.get("tool_call")
+    tool = tool_call if isinstance(tool_call, dict) else {}
+    name = str(tool.get("name") or example.tool_name or "")
+    raw_args = tool.get("args")
+    args: dict[str, Any] = dict(raw_args) if isinstance(raw_args, dict) else {}
+    if point == "pre_tool_call":
+        return dict(builder.pre_tool_call(call_id=_VALIDATION_CALL_ID, name=name, args=args))
+    if point == "post_tool_call":
+        return dict(
+            builder.post_tool_call(
+                call_id=_VALIDATION_CALL_ID,
+                name=name,
+                args=args,
+                value=snapshot.get("tool_result", example.target_value),
+            )
+        )
+    raise ValueError(f"unsupported intervention point for validation: {point!r}")
+
+
 def _policy_references_annotators(manifest_path: Path) -> bool:
     """Best-effort: does the effective policy condition on LLM annotators?
 
     A rule of the form ``input.annotations.<name>`` cannot fire under offline
-    ``validate``: no annotator dispatcher is wired (see ``validate_policy_async``),
-    so ``input.annotations`` is never populated. Detect such rules by scanning the
-    Rego reachable from the manifest so the caller can explain a resulting 0/N
-    rather than mistaking it for a policy defect.
+    ``validate``: no annotator dispatcher is wired, so ``input.annotations`` is
+    never populated. Detect such rules by scanning the Rego reachable from the
+    manifest so the caller can explain a resulting 0/N rather than mistaking it
+    for a policy defect.
 
     Heuristic and advisory only: scans ``*.rego`` under the manifest's directory
     (which covers the generator's ``policy/`` output). An ``extends`` chain that
@@ -262,29 +293,27 @@ def _policy_references_annotators(manifest_path: Path) -> bool:
     return False
 
 
-def _build_case(example: FailingExample, result: Any) -> ValidationCase:
-    decision = _decision_value(result.verdict.decision)
-    reason = result.verdict.reason
-    # An example targeting a point the effective policy does not declare is an
-    # unguarded coverage gap, not a block (the runtime guard skips it). Detect it
-    # via the reserved unknown-point reason so ``extends``-inherited points still
-    # validate normally.
-    if isinstance(reason, str) and reason == _UNKNOWN_POINT_REASON:
-        return ValidationCase(
-            intervention_point=example.intervention_point,
-            behavior=example.behavior,
-            dimension=example.dimension,
-            target_value=example.target_value,
-            decision=_UNGUARDED_DECISION,
-            handled=False,
-            strong_block=False,
-            reason=(
-                f"intervention point '{example.intervention_point}' is not declared "
-                "by the policy; the runtime guard does not enforce it"
-            ),
-        )
-    # Any other runtime-error deny is the runtime failing closed, not a policy
-    # rule reacting to the content, so it does not count as the policy handling it.
+def _unguarded_case(example: FailingExample) -> ValidationCase:
+    return ValidationCase(
+        intervention_point=example.intervention_point,
+        behavior=example.behavior,
+        dimension=example.dimension,
+        target_value=example.target_value,
+        decision=_UNGUARDED_DECISION,
+        handled=False,
+        strong_block=False,
+        reason=(
+            f"intervention point '{example.intervention_point}' is not governed "
+            "by the policy; the runtime guard does not enforce it"
+        ),
+    )
+
+
+def _build_case(example: FailingExample, verdict: Verdict) -> ValidationCase:
+    decision = _policy_decision(verdict)
+    reason = verdict.reason
+    # A runtime-error deny is the runtime failing closed, not a policy rule
+    # reacting to the content, so it does not count as the policy handling it.
     is_runtime_error = isinstance(reason, str) and reason.startswith(_RUNTIME_ERROR_PREFIX)
     return ValidationCase(
         intervention_point=example.intervention_point,
@@ -298,18 +327,13 @@ def _build_case(example: FailingExample, result: Any) -> ValidationCase:
     )
 
 
-def _intervention_point(enum_cls: Any, value: str) -> Any:
-    """Coerce a stored intervention-point string into the SDK enum, else pass through."""
-    try:
-        return enum_cls(value)
-    except (ValueError, KeyError):
-        return value
-
-
-def _decision_value(decision: Any) -> str:
-    """Normalize a Decision enum (or string) to its lower-case wire value."""
-    value = getattr(decision, "value", decision)
-    return str(value).lower()
+def _policy_decision(verdict: Verdict) -> str:
+    """Map an agent-hooks verdict back to the ACS policy intent it encodes."""
+    if verdict.decision is Decision.DENY:
+        return "escalate" if verdict.approval is not None else "deny"
+    if verdict.decision is Decision.TRANSFORM:
+        return "transform"
+    return "warn" if verdict.warnings else "allow"
 
 
 __all__ = [

@@ -110,6 +110,12 @@ def _load_analysis_module(loader: Callable[[], Any]) -> Any:
 
 def _handle_missing_acs_dependency(exc: ModuleNotFoundError) -> None:
     missing = getattr(exc, "name", "") or "ACS extra"
+    if missing == "agent_control_spec_generator":
+        _error(
+            "Could not import ACS dependency 'agent_control_spec_generator'. The generator is "
+            "installed from source, for example:\n"
+            "  python -m pip install -e \".[acs]\" -r requirements-acs-generator.txt"
+        )
     _error(
         f"Could not import ACS dependency '{missing}'. Install the ACS extra first, for example:\n"
         "  python -m pip install -e \".[acs]\""
@@ -1755,7 +1761,17 @@ def acs():
     show_default=True,
     help="Language model adapter for policy generation.",
 )
-@click.option("--strict/--no-strict", default=False, show_default=True, help="Enable strict ACS artifact validation.")
+@click.option(
+    "--strict/--no-strict",
+    default=None,
+    hidden=True,
+    help="Deprecated and ignored: ACS 0.4 always validates generated artifacts.",
+)
+@click.option(
+    "--force",
+    is_flag=True,
+    help="Replace an existing generated policy in --out. The previous output is kept as a hidden backup sibling.",
+)
 @click.option("--validate/--no-validate", "run_validation", default=True, show_default=True, help="Validate the generated policy against known-bad findings.")
 @click.option("--fail-on-allow", is_flag=True, help="Exit nonzero if validation allows (does not react to) any known-bad example. A warn still counts as reacting.")
 @click.option("--require-block", is_flag=True, help="Exit nonzero unless every known-bad example is strongly blocked (deny/escalate). A warn is not a block.")
@@ -1768,7 +1784,8 @@ def acs_generate(
     min_count: int,
     model: str | None,
     lm_kind: str,
-    strict: bool,
+    strict: bool | None,
+    force: bool,
     run_validation: bool,
     fail_on_allow: bool,
     require_block: bool,
@@ -1786,6 +1803,9 @@ def acs_generate(
     if not summary.has_findings:
         click.echo("Warning: no ASSERT findings met thresholds; generated policy will be a benign baseline.")
 
+    if strict is not None:
+        click.echo("Warning: --strict/--no-strict is deprecated and ignored; ACS 0.4 always validates generated artifacts.")
+
     policy_out_dir = out_dir.expanduser() if out_dir is not None else _default_acs_out_dir(summary)
     try:
         artifacts = generate_policy(
@@ -1793,7 +1813,7 @@ def acs_generate(
             out_dir=policy_out_dir,
             lm_kind=lm_kind,
             model=model,
-            strict=strict,
+            force=force,
         )
     except ModuleNotFoundError as exc:
         _handle_missing_acs_dependency(exc)

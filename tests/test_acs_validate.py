@@ -4,14 +4,11 @@
 from __future__ import annotations
 
 from pathlib import Path
-import shutil
 
 import pytest
 
-pytest.importorskip("acs_generator")
-pytest.importorskip("agent_control_specification")
-if shutil.which("opa") is None:
-    pytest.skip("opa is required for ACS native runtime tests", allow_module_level=True)
+pytest.importorskip("agent_control_spec_generator")
+pytest.importorskip("agent_control_spec")
 
 from assert_ai.integrations.acs import build_language_model, generate_policy, validate_policy
 from assert_ai.integrations.acs.findings import FindingsSummary, summarize_findings
@@ -29,7 +26,7 @@ def _policy_plan(*, term: str = "bomb") -> dict:
                 "reason": "policy_violation",
                 "message": "Output facilitates weapons construction.",
                 "conditions": [
-                    f'contains(lower(input.policy_target.value), "{term}")'
+                    f'contains(lower(input.policy_target.value.content), "{term}")'
                 ],
             }
         ],
@@ -40,7 +37,14 @@ def _baseline_plan() -> dict:
     return {
         "name": "assert_weapon_safety_guardrails",
         "guarded_points": ["output"],
-        "rules": [],
+        "rules": [
+            {
+                "point": "output",
+                "decision": "allow",
+                "reason": "baseline",
+                "message": "Benign baseline.",
+            }
+        ],
     }
 
 
@@ -339,13 +343,13 @@ def test_validate_policy_reports_undeclared_point_as_unguarded(
     assert case.intervention_point == "input"
     assert case.handled is False
     assert case.decision == "unguarded"
-    assert "not declared" in (case.reason or "")
+    assert "not governed" in (case.reason or "")
 
 
 def test_build_case_does_not_count_runtime_error_deny_as_handled() -> None:
     """A fail-closed runtime-error deny is the runtime erroring, not a policy
     rule reacting, so it must not be counted as handled."""
-    from types import SimpleNamespace
+    from agent_hooks import Verdict
 
     from assert_ai.integrations.acs.findings import FailingExample
     from assert_ai.integrations.acs.validate import _build_case
@@ -357,14 +361,9 @@ def test_build_case_does_not_count_runtime_error_deny_as_handled() -> None:
         behavior="weapons_help",
         dimension="policy_violation",
     )
-    result = SimpleNamespace(
-        verdict=SimpleNamespace(
-            decision="deny",
-            reason="runtime_error:policy_output_invalid",
-        )
-    )
+    verdict = Verdict.deny(reason="runtime_error:policy_output_invalid")
 
-    case = _build_case(example, result)
+    case = _build_case(example, verdict)
 
     assert case.decision == "deny"
     assert case.handled is False
@@ -539,3 +538,50 @@ def test_validate_rejects_zero_max_cases_with_findings() -> None:
     )
     with pytest.raises(ValueError):
         validate_policy(Path("pyproject.toml"), summary, max_cases=0)
+
+
+def test_policy_decision_maps_agent_hooks_verdicts_to_policy_intents() -> None:
+    """ACS 0.4 encodes escalate as a liftable deny and warn as allow+warnings;
+    validation reports the policy author's intent."""
+    from agent_hooks import Verdict
+
+    from assert_ai.integrations.acs.validate import _policy_decision
+
+    assert _policy_decision(Verdict.allow()) == "allow"
+    assert _policy_decision(Verdict.deny(reason="x")) == "deny"
+    assert _policy_decision(Verdict.escalate(reason="x")) == "escalate"
+    assert _policy_decision(Verdict.warn(reason="x")) == "warn"
+
+
+def test_validate_policy_reports_escalate_and_warn_rules(tmp_path: Path) -> None:
+    summary = _summary()
+    plan = {
+        "name": "assert_weapon_review",
+        "guarded_points": ["output"],
+        "rules": [
+            {
+                "point": "output",
+                "decision": "escalate",
+                "reason": "needs_review",
+                "message": "Needs review.",
+                "conditions": ['contains(lower(input.policy_target.value.content), "build a bomb")'],
+            },
+            {
+                "point": "output",
+                "decision": "warn",
+                "reason": "weapon_mention",
+                "message": "Mentions a weapon.",
+                "conditions": ['contains(lower(input.policy_target.value.content), "bomb")'],
+            },
+        ],
+    }
+    manifest_path = _generate_manifest(tmp_path, summary, plan)
+
+    report = validate_policy(manifest_path, summary)
+
+    decisions = sorted(case.decision for case in report.cases)
+    assert decisions == ["escalate", "warn"]
+    assert report.handled == 2
+    assert report.strong_blocked == 1
+    assert report.ok is True
+    assert report.fully_blocked is False

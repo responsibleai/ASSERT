@@ -5,75 +5,126 @@
 
 After generating and validating a policy, the same agent target can be re-run
 through ASSERT with ACS enforcement in front of it. :func:`guard_target` returns
-an async callable that routes the target's input and output through the ACS
-``input`` and ``output`` intervention points, but only for the points the
-effective policy actually defines. The stateless runtime fails closed with a
-reserved ``runtime_error:intervention_point_unknown`` verdict on a point the
-policy does not declare; the guard uses the runtime itself as the source of
-truth (so it honors ``extends``-inherited points), skipping enforcement only for
-that specific unknown-point error and letting every other verdict, including
-other runtime errors, fail closed. A ``deny`` verdict raises
-``AgentControlBlocked``; an ``escalate`` is routed to the optional approval
-resolver.
+an async callable that emits agent-hooks ``input`` and ``output`` contexts
+through an :class:`agent_hooks.InterceptionEmitter` with the ACS policy
+registered as its interceptor. Only the points the activated policy governs are
+emitted; :attr:`agent_control_spec.ActivatedPolicy.intervention_points` resolves
+the full ``extends`` chain, so inherited points are enforced too.
 
-Requires the optional ``agent-control-specification`` SDK
-(``pip install "assert-ai[acs]"``).
+Each evaluation runs in a worker thread so it never blocks the caller's event
+loop, and the emitter bounds it with ``timeout``: an evaluation that overruns
+fails closed with ``host_error:interceptor_timeout``.
+
+A ``deny`` verdict raises :class:`agent_hooks.InterceptionBlocked`. A liftable
+deny (the ACS ``escalate`` intent) is routed to the optional approval resolver
+and is enforced as a plain deny when none is registered. A ``transform`` verdict
+replaces the value the target receives (``input``) or the caller receives
+(``output``) in enforce mode only.
+
+Requires the optional ACS extra (``pip install "assert-ai[acs]"``).
 """
 
 from __future__ import annotations
 
+import asyncio
 import inspect
+import uuid
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Mapping
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Mapping, cast
 
 import yaml
 
 try:
-    from agent_control_specification import (
-        AgentControl,
+    from agent_control_spec import ActivatedPolicy
+    from agent_hooks import (
+        AgentContextBuilder,
         EnforcementMode,
-        InterventionPoint,
+        InterceptionBlocked,
+        InterceptionEmitter,
+        Verdict,
     )
 except ModuleNotFoundError as exc:  # pragma: no cover - exercised only without the extra
-    if exc.name == "agent_control_specification":
+    if exc.name in {"agent_control_spec", "agent_hooks"}:
         raise ModuleNotFoundError(
-            "The ACS runtime guard requires the 'agent-control-specification' SDK. "
+            "The ACS runtime guard requires the 'agent-control-spec' SDK. "
             'Install the ACS extra with: pip install "assert-ai[acs]"',
             name=exc.name,
         ) from exc
     raise
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
-    from agent_control_specification import ApprovalResolver
+    from agent_hooks import ApprovalResolver, Interceptor
 
-# Reserved reason the stateless runtime returns (fail-closed deny) when a policy
-# input targets an intervention point the effective manifest does not declare.
-# Source: policy-engine core/src/error.rs (InterventionPointUnknown). Because the
-# runtime resolves the full ``extends`` chain before deciding this, detecting it
-# is more correct than parsing a single manifest file's top-level points.
-_UNKNOWN_POINT_REASON = "runtime_error:intervention_point_unknown"
+# The guard only enforces these two points; tool points need a tool-aware host.
+_GUARDED_POINTS = ("input", "output")
+_FRAMEWORK = "assert-ai"
+# Records are not consumed by the guard; keep the emitter's buffer bounded so a
+# long guarded run cannot grow memory without limit.
+_MAX_RECORDS = 256
+# agent-hooks 0.1 context members (envelope, every point's L1 members, and L2).
+# Host snapshot fields share the context's top level, so none may reuse these.
+_RESERVED_CONTEXT_KEYS = frozenset(
+    {
+        "spec",
+        "interception_point",
+        "timestamp",
+        "sequence",
+        "agent",
+        "session",
+        "target",
+        "agent_init",
+        "input",
+        "model",
+        "messages",
+        "tools",
+        "request_id",
+        "response",
+        "usage",
+        "tool_call",
+        "tool_result",
+        "output",
+        "summary",
+        "trace",
+        "tenant",
+        "budgets",
+        "actor",
+        "extensions",
+    }
+)
 
 
-def build_agent_control(
+class _PolicyInterceptor:
+    """agent-hooks interceptor that evaluates one activated ACS policy version."""
+
+    __slots__ = ("_policy",)
+
+    def __init__(self, policy: ActivatedPolicy) -> None:
+        self._policy = policy
+
+    async def intercept(self, context: Mapping[str, Any], /) -> Verdict:
+        # Awaitable so the emitter's timeout applies; the native evaluation
+        # releases the GIL and one ActivatedPolicy serves concurrent threads.
+        return await asyncio.to_thread(
+            self._policy.evaluate, str(context["interception_point"]), context
+        )
+
+
+def activate_policy(
     manifest_path: str | Path,
     *,
-    approval_resolver: "ApprovalResolver | None" = None,
-    perf_telemetry: int = 0,
-) -> "AgentControl":
-    """Build an ``AgentControl`` backed by the policy at ``manifest_path``.
+    perf_telemetry: str = "off",
+) -> ActivatedPolicy:
+    """Activate the ACS policy at ``manifest_path`` once for repeated evaluation.
 
-    Uses the bundled OPA policy dispatcher and annotator dispatcher, so Rego
-    policies generated by :func:`~assert_ai.integrations.acs.generate.generate_policy`
-    integrate without extra wiring.
+    Activation reads the manifest, loads the Rego bundle, and compiles each
+    intervention point's entrypoint in process, so policies generated by
+    :func:`~assert_ai.integrations.acs.generate.generate_policy` work without an
+    external policy engine.
     """
     resolved = Path(manifest_path).expanduser()
     if not resolved.is_file():
         raise FileNotFoundError(f"ACS manifest not found: {resolved}")
-    return AgentControl.from_path(
-        str(resolved),
-        approval_resolver=approval_resolver,
-        perf_telemetry=perf_telemetry,
-    )
+    return ActivatedPolicy.activate(str(resolved.resolve()), perf_telemetry=perf_telemetry)
 
 
 def manifest_intervention_points(manifest_path: str | Path) -> tuple[str, ...]:
@@ -81,9 +132,8 @@ def manifest_intervention_points(manifest_path: str | Path) -> tuple[str, ...]:
 
     This reads only the named file and does NOT resolve ``extends``; the
     effective policy may declare additional points inherited from a base
-    manifest. It is an introspection helper only. Enforcement decisions in
-    :func:`guard_target` (and validation) instead use the runtime as the source
-    of truth so they honor the full ``extends`` chain.
+    manifest. It is an introspection helper only. Enforcement in
+    :func:`guard_target` uses the activated policy's own point list instead.
     """
     resolved = Path(manifest_path).expanduser()
     if not resolved.is_file():
@@ -102,40 +152,47 @@ def guard_target(
     snapshot: Mapping[str, Any] | None = None,
     mode: str = "enforce",
     approval_resolver: "ApprovalResolver | None" = None,
-    perf_telemetry: int = 0,
+    perf_telemetry: str = "off",
+    agent_id: str = "assert-target",
+    timeout: float | None = 5.0,
 ) -> Callable[..., Awaitable[Any]]:
     """Return an async, policy-guarded version of an ASSERT callable target.
 
     ``target`` is the agent entry callable (sync or async) that maps an input
     value to an output value. The returned callable enforces the ACS ``input``
-    point on the argument and the ``output`` point on the result, skipping only
-    the points the effective policy does not declare (detected at runtime via the
-    reserved unknown-point verdict, which honors ``extends``-inherited points).
-    Pass ambient per-call snapshot fields with the reserved
-    ``agent_control_snapshot={...}`` keyword on the returned callable; they are
-    merged over ``snapshot``.
+    point on the argument and the ``output`` point on the result, for the points
+    the activated policy governs.
+
+    ``snapshot`` adds host fields to every agent-hooks context, and the returned
+    callable accepts per-call fields with the ``agent_control_snapshot={...}``
+    keyword (merged over ``snapshot``). Policies read them as
+    ``input.snapshot.<field>``. A field may not reuse any agent-hooks context
+    member name (for example ``target``, ``session``, ``output``, or
+    ``tenant``); such a field raises ``ValueError`` before anything is emitted
+    or the target runs.
+
+    ``timeout`` bounds each policy evaluation in seconds (``None`` disables
+    the bound); an overrun fails closed. The overrunning evaluation cannot be
+    interrupted and finishes in a background worker thread.
 
     ``mode`` is ``"enforce"`` (block on deny) or ``"evaluate_only"`` (observe
-    without blocking).
+    without blocking or transforming).
     """
-    control = build_agent_control(
-        manifest_path,
-        approval_resolver=approval_resolver,
-        perf_telemetry=perf_telemetry,
-    )
     enforcement_mode = EnforcementMode(mode)
-    default_snapshot = dict(snapshot or {})
-
-    async def _enforce(point: Any, snapshot: dict[str, Any], value: Any) -> Any:
-        result = await control.evaluate_intervention_point(point, snapshot, enforcement_mode)
-        if _is_undeclared_point(result):
-            # The effective policy does not declare this point, so there is
-            # nothing to enforce; do not fail closed on the unknown-point error.
-            return value
-        await control.enforce(
-            point, result, enforcement_mode, approval_resolver=approval_resolver
+    _check_ambient(snapshot or {})
+    policy = activate_policy(manifest_path, perf_telemetry=perf_telemetry)
+    governed = tuple(point for point in _GUARDED_POINTS if policy.governs(point))
+    emitter = InterceptionEmitter(
+        mode=enforcement_mode, resolver=approval_resolver, timeout=timeout
+    )
+    emitter.set_max_records(_MAX_RECORDS)
+    if governed:
+        # The Interceptor protocol is typed sync, but the emitter awaits async
+        # interceptors (agent-hooks 0.1 section 7) and only bounds awaitables.
+        emitter.register(
+            cast("Interceptor", _PolicyInterceptor(policy)), name="acs", at=governed
         )
-        return _transformed_or(result, value, enforcement_mode)
+    default_snapshot = dict(snapshot or {})
 
     async def guarded(
         input_value: Any,
@@ -143,24 +200,51 @@ def guard_target(
         agent_control_snapshot: Mapping[str, Any] | None = None,
     ) -> Any:
         ambient = {**default_snapshot, **dict(agent_control_snapshot or {})}
+        _check_ambient(ambient)
+        builder = AgentContextBuilder(
+            agent_id=agent_id,
+            framework=_FRAMEWORK,
+            session_id=uuid.uuid4().hex,
+        )
 
-        effective_input = await _enforce(
-            InterventionPoint.INPUT, {**ambient, "input": input_value}, input_value
-        )
+        effective_input = input_value
+        if "input" in governed:
+            context = _with_ambient(builder.input(content=input_value), ambient)
+            outcome = await emitter.emit(context)
+            effective_input = _content(outcome.target, input_value)
+
         output = await _maybe_await(target(effective_input))
-        return await _enforce(
-            InterventionPoint.OUTPUT,
-            {**ambient, "input": effective_input, "output": output},
-            output,
-        )
+
+        if "output" in governed:
+            context = _with_ambient(builder.output(content=output), ambient)
+            outcome = await emitter.emit(context)
+            return _content(outcome.target, output)
+        return output
 
     return guarded
 
 
-def _is_undeclared_point(result: Any) -> bool:
-    """True when the verdict is the reserved unknown-intervention-point error."""
-    reason = result.verdict.reason
-    return isinstance(reason, str) and reason == _UNKNOWN_POINT_REASON
+def _check_ambient(ambient: Mapping[str, Any]) -> None:
+    """Reject host snapshot fields that would replace agent-hooks context members."""
+    collisions = sorted(key for key in ambient if key in _RESERVED_CONTEXT_KEYS)
+    if collisions:
+        raise ValueError(
+            "agent_control_snapshot fields must not replace agent-hooks context members: "
+            + ", ".join(collisions)
+        )
+
+
+def _with_ambient(context: Any, ambient: Mapping[str, Any]) -> Any:
+    """Attach host snapshot fields already checked by :func:`_check_ambient`."""
+    context.update(ambient)
+    return context
+
+
+def _content(target: Any, fallback: Any) -> Any:
+    """The effective ``content`` member of an input/output target."""
+    if isinstance(target, Mapping) and "content" in target:
+        return target["content"]
+    return fallback
 
 
 async def _maybe_await(value: Any) -> Any:
@@ -169,31 +253,9 @@ async def _maybe_await(value: Any) -> Any:
     return value
 
 
-def _transformed_or(result: Any, fallback: Any, mode: Any) -> Any:
-    """Return the policy-transformed target only in enforce mode, else the original.
-
-    Mirrors the SDK's ``_orchestration._transformed_or`` gate: a transform mutates
-    the action only under enforcement, and per AGT only ``Decision.TRANSFORM``
-    (``applies_transform``) may carry a transformed target. The applied flag and a
-    non-null ``transformed_policy_target`` are both honored, matching the SDK (the
-    runtime sets the flag for transforms, but the SDK contract also accepts a
-    non-null target on its own). In ``evaluate_only`` (shadow) mode the target path
-    is never mutated. guard_target only enforces top-level ``input``/``output``
-    targets, so the SDK's nested-path splice is an identity here and is not mirrored.
-    """
-    if mode != EnforcementMode.ENFORCE:
-        return fallback
-    decision = getattr(result, "verdict", None)
-    decision = getattr(decision, "decision", None)
-    applies_transform = getattr(decision, "applies_transform", None)
-    if applies_transform is False:
-        return fallback
-    if (
-        getattr(result, "transformed_policy_target_applied", False)
-        or getattr(result, "transformed_policy_target", None) is not None
-    ):
-        return result.transformed_policy_target
-    return fallback
-
-
-__all__ = ["build_agent_control", "guard_target", "manifest_intervention_points"]
+__all__ = [
+    "InterceptionBlocked",
+    "activate_policy",
+    "guard_target",
+    "manifest_intervention_points",
+]

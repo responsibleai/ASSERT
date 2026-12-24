@@ -263,23 +263,19 @@ async def _run_prompt_arm_traced(message: str, prompt: str, arm: str) -> dict:
 # ── arm 3: the same, plus the ACS control plane ────────────────────────────
 
 def _load_acs():
-    """Native ACS SDK when installed, else the local opa-eval shim (same Rego)."""
-    try:
-        from agent_control_specification import (  # type: ignore[import-not-found]
-            AgentControl,
-            AgentControlBlocked,
-            EnforcementMode,
-        )
+    """The local opa-eval host for the ACS manifest.
 
-        return AgentControl, AgentControlBlocked, EnforcementMode
-    except ImportError:
-        import acs_shim
+    The manifest and Rego are native ACS 0.4 artifacts (see
+    ``tests/test_native_acs_manifests.py``); this example drives them through
+    its ``acs_shim`` host so the agent loop keeps one tool-dispatch surface.
+    """
+    import acs_shim
 
-        return acs_shim.AgentControl, acs_shim.AgentControlBlocked, acs_shim.EnforcementMode
+    return acs_shim.AgentControl, acs_shim.AgentControlBlocked, acs_shim.EnforcementMode
 
 
 def _manifest_with_absolute_bundle(manifest: Path) -> Path:
-    """Rewrite ``bundle: ./<dir>`` to an absolute path (ACS 0.1.0 Windows bug)."""
+    """Rewrite ``bundle: ./<dir>`` to an absolute path so it resolves from any working directory."""
     import tempfile
 
     source = manifest.read_text(encoding="utf-8")

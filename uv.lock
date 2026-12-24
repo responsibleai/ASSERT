@@ -15,28 +15,38 @@ resolution-markers = [
 ]
 
 [[package]]
-name = "acs-generator"
-version = "0.3.1b0"
+name = "agent-control-spec"
+version = "0.4.0b2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "jsonschema" },
-    { name = "pyyaml" },
+    { name = "agent-hooks-sdk" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/f1/a8/0163e8ef3be2ab828328ebb876793448a7edff6dc2fee448fd5619c2fab1/acs_generator-0.3.1b0.tar.gz", hash = "sha256:30cc30fbe021ec90306f81a79a360d6a5c6995ad0588d2d24ac36b05aba5169d", size = 26938, upload-time = "2026-06-02T23:47:43.066Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/0e/f5/98fdea1c9a976fadc9e5e6a49f4faa81841a68fc7c14781d7b2c4fe6b129/agent_control_spec-0.4.0b2.tar.gz", hash = "sha256:2ca9829425558464b4363cedacb9d1bc747f490bdc89c54dec5f93a1e0b64dd7", size = 460008, upload-time = "2026-11-04T21:51:26.301Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a1/0f/dce29a050b34492f9212643990a24ccef49b1f7cc2f76d68813223fa4f25/acs_generator-0.3.1b0-py3-none-any.whl", hash = "sha256:d5ac9aa06a1c1249deb7257c99809c135264c54fbdbfccdf56b620e679cd7377", size = 30136, upload-time = "2026-06-02T23:47:44.049Z" },
+    { url = "https://files.pythonhosted.org/packages/21/ba/97f8ba0f4989dd65ab98cfcebd65b21d564532386597f249c13379822fa8/agent_control_spec-0.4.0b2-cp311-abi3-manylinux_2_34_x86_64.whl", hash = "sha256:5dbe244feeccb25590dacab085bc97d40589b21f19de420385c145b2e1ded4e7", size = 8646731, upload-time = "2026-11-04T21:51:24.266Z" },
 ]
 
 [[package]]
-name = "agent-control-specification"
-version = "0.3.1b0"
-source = { registry = "https://pypi.org/simple" }
+name = "agent-control-spec-generator"
+version = "0.4.0b2"
+source = { git = "https://github.com/responsibleai/agent-control-spec?subdirectory=generator&rev=b11ae38b1bd53d299789c1724f4f94f80a0c6540#b11ae38b1bd53d299789c1724f4f94f80a0c6540" }
 dependencies = [
+    { name = "agent-control-spec" },
+    { name = "agent-hooks-sdk" },
     { name = "pyyaml" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/69/1d/1c7ddb9c64c602c30054489772bf8c2e67b58d934d8fd6ad7df0f076fd4c/agent_control_specification-0.3.1b0.tar.gz", hash = "sha256:2dbf77f25c5768d8321401b6a9c85660900f525e777d37fd9bbbdec7704153ac", size = 270604, upload-time = "2026-06-02T23:44:52.361Z" }
+
+[[package]]
+name = "agent-hooks-sdk"
+version = "0.1.0b3"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/20/bb/1601e190adfd00cd6c00215be6f07498039ef122da3da6172ebd49458c30/agent_hooks_sdk-0.1.0b3.tar.gz", hash = "sha256:5a53fe5aec97ee6b08642398ea0ecc493b8dd7e08272f3927ff6876219fb2fec", size = 233539, upload-time = "2026-10-22T08:28:33.711Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/b2/00/de60f8d82694adbf588d203057fcde7610d345c0270a33044230f4ed6883/agent_control_specification-0.3.1b0-cp311-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:c45ffb572f42247e4c9317539cddbab3eb9009bfce3eccc865fdc764760c60c7", size = 2104993, upload-time = "2026-06-04T18:50:35.085Z" },
+    { url = "https://files.pythonhosted.org/packages/29/4a/719078a56ea0a980d0ecedfca155cc76cdf541d13a6ed43657aeeb2ab22f/agent_hooks_sdk-0.1.0b3-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:92083fc46bea28a868d4440b4be76d1bcb71137b598352b5f8c0a349d2d2e14d", size = 796645, upload-time = "2026-10-22T08:28:26.660Z" },
+    { url = "https://files.pythonhosted.org/packages/b7/d9/8c44d3ddeed8548b6f0a31a786cfc25d24af3adc6cc327d63a85a517375e/agent_hooks_sdk-0.1.0b3-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:910b9cc111109e9013aec511fc83271c4c58d316b73e2b68d24aa05e002eca27", size = 758462, upload-time = "2026-10-22T08:28:28.332Z" },
+    { url = "https://files.pythonhosted.org/packages/ef/56/ccbec5af101c8fb0df233f9ca3bd2c2cbc8d5dbfa94fb8e49f176d46b680/agent_hooks_sdk-0.1.0b3-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:9f1504625ccf8aff3a83c5bb0370221e0c7461e5ebcc37ae2adc98418cebd82a", size = 817431, upload-time = "2026-10-22T08:28:29.645Z" },
+    { url = "https://files.pythonhosted.org/packages/9b/b6/4a1e61a5c46e108c46e050448aea151c6fd902f60c1c03f6dcbd727b39b2/agent_hooks_sdk-0.1.0b3-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:a471666a8f3d995a2b4c831c3790704b14bf5b7d595f82f5009c36ef25d05090", size = 855623, upload-time = "2026-10-22T08:28:30.983Z" },
+    { url = "https://files.pythonhosted.org/packages/03/92/f8885f6f1f85c49c8016a7b6194ce1ab15dc544944c0e1d306b800b092e2/agent_hooks_sdk-0.1.0b3-cp310-abi3-win_amd64.whl", hash = "sha256:f92903b98196d255e23fd921df7ec957c3fc214461bd590c94aa7eeab9ea7920", size = 676518, upload-time = "2026-10-22T08:28:32.413Z" },
 ]
 
 [[package]]
@@ -453,12 +463,12 @@ dependencies = [
 
 [package.optional-dependencies]
 acs = [
-    { name = "acs-generator" },
-    { name = "agent-control-specification" },
+    { name = "agent-control-spec" },
+    { name = "agent-hooks-sdk" },
 ]
 all = [
-    { name = "acs-generator" },
-    { name = "agent-control-specification" },
+    { name = "agent-control-spec" },
+    { name = "agent-hooks-sdk" },
     { name = "arize-phoenix" },
     { name = "arize-phoenix-otel" },
     { name = "azure-identity" },
@@ -475,8 +485,8 @@ azure-auth = [
     { name = "azure-identity" },
 ]
 dev = [
-    { name = "acs-generator" },
-    { name = "agent-control-specification" },
+    { name = "agent-control-spec" },
+    { name = "agent-hooks-sdk" },
     { name = "numpy" },
     { name = "openai" },
     { name = "pytest" },
@@ -494,6 +504,7 @@ phoenix = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "agent-control-spec-generator" },
     { name = "assert-ai", extra = ["acs", "analysis"] },
     { name = "pytest" },
     { name = "pytest-timeout" },
@@ -501,8 +512,8 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "acs-generator", marker = "extra == 'acs'", specifier = ">=0.3.1b0,<0.4" },
-    { name = "agent-control-specification", marker = "extra == 'acs'", specifier = ">=0.3.1b0" },
+    { name = "agent-control-spec", marker = "extra == 'acs'", specifier = ">=0.4.0b2,<0.5" },
+    { name = "agent-hooks-sdk", marker = "extra == 'acs'", specifier = ">=0.1.0b3,<0.2" },
     { name = "aiohttp", specifier = ">=3.12.0" },
     { name = "arize-phoenix", marker = "extra == 'phoenix'", specifier = ">=19.17.0,<19.18.0" },
     { name = "arize-phoenix-otel", marker = "extra == 'phoenix'", specifier = ">=0.15.0" },
@@ -531,6 +542,7 @@ provides-extras = ["phoenix", "analysis", "embeddings", "azure-auth", "acs", "al
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "agent-control-spec-generator", git = "https://github.com/responsibleai/agent-control-spec?subdirectory=generator&rev=b11ae38b1bd53d299789c1724f4f94f80a0c6540" },
     { name = "assert-ai", extras = ["analysis", "acs"] },
     { name = "pytest", specifier = ">=9.0.3" },
     { name = "pytest-timeout", specifier = ">=2.2.0" },

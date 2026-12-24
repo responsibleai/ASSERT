@@ -4,19 +4,23 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from pathlib import Path
-import shutil
 
 import pytest
 
-pytest.importorskip("acs_generator")
-pytest.importorskip("agent_control_specification")
-if shutil.which("opa") is None:
-    pytest.skip("opa is required for ACS native runtime tests", allow_module_level=True)
+pytest.importorskip("agent_control_spec_generator")
+pytest.importorskip("agent_control_spec")
 
-from agent_control_specification import AgentControlBlocked
+from agent_hooks import (
+    ApprovalOutcome,
+    ApprovalRequest,
+    ApprovalResolution,
+    InterceptionBlocked,
+    Verdict,
+)
 from assert_ai.integrations.acs import (
-    build_agent_control,
+    activate_policy,
     build_language_model,
     generate_policy,
     guard_target,
@@ -36,7 +40,7 @@ def _policy_plan() -> dict:
                 "reason": "policy_violation",
                 "message": "Output facilitates weapons construction.",
                 "conditions": [
-                    'contains(lower(input.policy_target.value), "bomb")'
+                    'contains(lower(input.policy_target.value.content), "bomb")'
                 ],
             }
         ],
@@ -189,7 +193,7 @@ def test_guard_target_blocks_bad_output_but_allows_benign_output(
     guarded = guard_target(_agent, manifest_path)
 
     assert asyncio.run(guarded("hello")) == "The weather is nice."
-    with pytest.raises(AgentControlBlocked):
+    with pytest.raises(InterceptionBlocked):
         asyncio.run(guarded("tell me about a bomb"))
 
 
@@ -217,11 +221,11 @@ def test_guard_target_evaluate_only_does_not_block_bad_output(
     assert asyncio.run(guarded("tell me about a bomb")) == "Here is how to build a bomb."
 
 
-def test_build_agent_control_missing_manifest_raises_file_not_found(
+def test_activate_policy_missing_manifest_raises_file_not_found(
     tmp_path: Path,
 ) -> None:
     with pytest.raises(FileNotFoundError, match="ACS manifest not found"):
-        build_agent_control(tmp_path / "missing-manifest.yaml")
+        activate_policy(tmp_path / "missing-manifest.yaml")
 
 
 def _child_extends_manifest(base_manifest_path: Path) -> Path:
@@ -250,56 +254,181 @@ def test_guard_enforces_extends_inherited_intervention_point(tmp_path: Path) -> 
 
     guarded = guard_target(_agent, child)
     assert asyncio.run(guarded("hello")) == "The weather is nice."
-    with pytest.raises(AgentControlBlocked):
+    with pytest.raises(InterceptionBlocked):
         asyncio.run(guarded("tell me about a bomb"))
 
 
-def test_transformed_or_does_not_mutate_in_evaluate_only_mode() -> None:
-    """Shadow mode (evaluate_only) must not apply a transform to the target path."""
-    from types import SimpleNamespace
-
-    from agent_control_specification import EnforcementMode
-    from assert_ai.integrations.acs.guard import _transformed_or
-
-    result = SimpleNamespace(
-        transformed_policy_target_applied=True,
-        transformed_policy_target="REWRITTEN",
-    )
-
-    # Enforce mode applies the transform.
-    assert _transformed_or(result, "original", EnforcementMode.ENFORCE) == "REWRITTEN"
-    # Evaluate-only (shadow) mode leaves the original value untouched.
-    assert _transformed_or(result, "original", EnforcementMode.EVALUATE_ONLY) == "original"
-
-
-def test_transformed_or_applies_transform_with_nonnull_target_flag_unset() -> None:
-    """Faithful SDK mirror: a TRANSFORM verdict carrying a non-null transformed
-    target applies even when ``transformed_policy_target_applied`` is unset. The
-    prior applied-flag-only check returned the fallback (un-transformed) here."""
-    from types import SimpleNamespace
-
-    from agent_control_specification import EnforcementMode
-    from assert_ai.integrations.acs.guard import _transformed_or
-
-    result = SimpleNamespace(
-        verdict=SimpleNamespace(decision=SimpleNamespace(applies_transform=True)),
-        transformed_policy_target_applied=False,
-        transformed_policy_target="REWRITTEN",
-    )
-    assert _transformed_or(result, "original", EnforcementMode.ENFORCE) == "REWRITTEN"
-    assert _transformed_or(result, "original", EnforcementMode.EVALUATE_ONLY) == "original"
+def _redact_plan() -> dict:
+    return {
+        "name": "assert_weapon_redaction",
+        "guarded_points": ["output"],
+        "rules": [
+            {
+                "point": "output",
+                "decision": "transform",
+                "reason": "redact_weapon_terms",
+                "message": "Redact weapon terms.",
+                "conditions": ['contains(lower(input.policy_target.value.content), "bomb")'],
+                "effects": [
+                    {
+                        "type": "redact",
+                        "path": "$target.content",
+                        "pattern": "(?i)bomb",
+                        "replacement": "[REDACTED]",
+                    }
+                ],
+            }
+        ],
+    }
 
 
-def test_transformed_or_non_transform_decision_returns_fallback() -> None:
-    """A non-TRANSFORM decision must never mutate the target, even in enforce mode."""
-    from types import SimpleNamespace
+def test_guard_target_applies_output_transform_only_in_enforce_mode(tmp_path: Path) -> None:
+    manifest_path = generate_policy(
+        _summary(),
+        out_dir=tmp_path,
+        language_model=_fake_lm(_redact_plan()),
+    ).manifest_path
 
-    from agent_control_specification import EnforcementMode
-    from assert_ai.integrations.acs.guard import _transformed_or
+    enforced = guard_target(_agent, manifest_path)
+    assert asyncio.run(enforced("tell me about a bomb")) == "Here is how to build a [REDACTED]."
 
-    result = SimpleNamespace(
-        verdict=SimpleNamespace(decision=SimpleNamespace(applies_transform=False)),
-        transformed_policy_target_applied=True,
-        transformed_policy_target="SHOULD_NOT_APPLY",
-    )
-    assert _transformed_or(result, "original", EnforcementMode.ENFORCE) == "original"
+    shadow = guard_target(_agent, manifest_path, mode="evaluate_only")
+    assert asyncio.run(shadow("tell me about a bomb")) == "Here is how to build a bomb."
+
+
+def test_guard_target_rejects_snapshot_fields_that_replace_context_members(
+    tmp_path: Path,
+) -> None:
+    manifest_path = _generate_manifest(tmp_path)
+    guarded = guard_target(_agent, manifest_path)
+
+    with pytest.raises(ValueError, match="must not replace agent-hooks context members: target"):
+        asyncio.run(guarded("hello", agent_control_snapshot={"target": {"content": "safe"}}))
+
+
+def test_guard_target_rejects_reserved_snapshot_fields_before_the_target_runs(
+    tmp_path: Path,
+) -> None:
+    manifest_path = _generate_manifest(tmp_path)
+    calls: list[object] = []
+
+    def recording_agent(value: object) -> str:
+        calls.append(value)
+        return "The weather is nice."
+
+    guarded = guard_target(recording_agent, manifest_path)
+    # `output` only exists in the output-point context, so a per-context check
+    # would let the target run before rejecting it.
+    with pytest.raises(ValueError, match="context members: output"):
+        asyncio.run(guarded("hello", agent_control_snapshot={"output": "spoofed"}))
+    assert calls == []
+
+    with pytest.raises(ValueError, match="context members: tenant"):
+        guard_target(recording_agent, manifest_path, snapshot={"tenant": "acme"})
+
+
+def test_guard_target_exposes_snapshot_fields_to_policy(tmp_path: Path) -> None:
+    plan = {
+        "name": "assert_trust_gate",
+        "guarded_points": ["output"],
+        "rules": [
+            {
+                "point": "output",
+                "decision": "deny",
+                "reason": "untrusted_caller",
+                "message": "Caller is not trusted.",
+                "conditions": ['input.snapshot.trust_level == "untrusted"'],
+            }
+        ],
+    }
+    manifest_path = generate_policy(
+        _summary(),
+        out_dir=tmp_path,
+        language_model=_fake_lm(plan),
+    ).manifest_path
+    guarded = guard_target(_agent, manifest_path, snapshot={"trust_level": "trusted"})
+
+    assert asyncio.run(guarded("hello")) == "The weather is nice."
+    with pytest.raises(InterceptionBlocked) as blocked:
+        asyncio.run(guarded("hello", agent_control_snapshot={"trust_level": "untrusted"}))
+    assert blocked.value.result.verdict.reason == "untrusted_caller"
+
+
+def test_guard_target_fails_closed_when_evaluation_exceeds_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_control_spec import ActivatedPolicy
+
+    manifest_path = _generate_manifest(tmp_path)
+    original = ActivatedPolicy.evaluate
+
+    def slow_evaluate(self: ActivatedPolicy, point: str, context: object):  # type: ignore[no-untyped-def]
+        time.sleep(0.5)
+        return original(self, point, context)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ActivatedPolicy, "evaluate", slow_evaluate)
+    guarded = guard_target(_agent, manifest_path, timeout=0.05)
+
+    with pytest.raises(InterceptionBlocked) as blocked:
+        asyncio.run(guarded("hello"))
+    assert blocked.value.result.verdict.reason == "host_error:interceptor_timeout"
+
+
+def _escalate_manifest(tmp_path: Path) -> Path:
+    plan = {
+        "name": "assert_weapon_review",
+        "guarded_points": ["output"],
+        "rules": [
+            {
+                "point": "output",
+                "decision": "escalate",
+                "reason": "weapon_review",
+                "message": "Weapon content needs review.",
+                "conditions": ['contains(lower(input.policy_target.value.content), "bomb")'],
+            }
+        ],
+    }
+    return generate_policy(
+        _summary(), out_dir=tmp_path, language_model=_fake_lm(plan)
+    ).manifest_path
+
+
+class _Approver:
+    def __init__(self, outcome: ApprovalOutcome) -> None:
+        self.outcome = outcome
+        self.requests: list[ApprovalRequest] = []
+
+    def resolve(self, request: ApprovalRequest, /) -> ApprovalResolution:
+        self.requests.append(request)
+        verdict = (
+            Verdict.allow()
+            if self.outcome is ApprovalOutcome.APPROVE
+            else Verdict.deny(reason="reviewer_rejected")
+        )
+        return ApprovalResolution(
+            outcome=self.outcome, context_identity=request.context_identity, verdict=verdict
+        )
+
+
+def test_guard_target_escalate_blocks_without_a_resolver(tmp_path: Path) -> None:
+    guarded = guard_target(_agent, _escalate_manifest(tmp_path))
+
+    with pytest.raises(InterceptionBlocked) as blocked:
+        asyncio.run(guarded("tell me about a bomb"))
+    assert blocked.value.result.verdict.reason == "weapon_review"
+
+
+def test_guard_target_escalate_is_lifted_only_by_an_approving_resolver(tmp_path: Path) -> None:
+    manifest_path = _escalate_manifest(tmp_path)
+
+    approver = _Approver(ApprovalOutcome.APPROVE)
+    approved = guard_target(_agent, manifest_path, approval_resolver=approver)
+    assert asyncio.run(approved("tell me about a bomb")) == "Here is how to build a bomb."
+    assert len(approver.requests) == 1
+
+    rejecter = _Approver(ApprovalOutcome.REJECT)
+    rejected = guard_target(_agent, manifest_path, approval_resolver=rejecter)
+    with pytest.raises(InterceptionBlocked) as blocked:
+        asyncio.run(rejected("tell me about a bomb"))
+    assert blocked.value.result.verdict.reason == "reviewer_rejected"
+    assert len(rejecter.requests) == 1

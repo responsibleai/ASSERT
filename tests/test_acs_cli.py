@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import builtins
 import json
-import shutil
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +24,7 @@ _PLAN = {
             "decision": "deny",
             "reason": "policy_violation",
             "message": "x",
-            "conditions": ['contains(lower(input.policy_target.value), "bomb")'],
+            "conditions": ['contains(lower(input.policy_target.value.content), "bomb")'],
         }
     ],
 }
@@ -101,17 +100,15 @@ def _write_synthetic_run(root: Path) -> Path:
 
 
 def _require_acs_validation_stack() -> None:
-    pytest.importorskip("acs_generator")
-    pytest.importorskip("agent_control_specification")
-    if shutil.which("opa") is None:
-        pytest.skip("opa is required for native ACS validation")
+    pytest.importorskip("agent_control_spec_generator")
+    pytest.importorskip("agent_control_spec")
 
 
 def _patch_fake_language_model(monkeypatch: pytest.MonkeyPatch) -> None:
-    acs_generator = pytest.importorskip("acs_generator")
+    generator = pytest.importorskip("agent_control_spec_generator")
 
     def build_fake_language_model(*_args: Any, **_kwargs: Any) -> Any:
-        return acs_generator.FakeLanguageModel([_PLAN])
+        return generator.StubLanguageModel([_PLAN])
 
     monkeypatch.setattr(
         "assert_ai.integrations.acs.generate.build_language_model",
@@ -150,6 +147,29 @@ def test_acs_generate_and_validate_round_trips_known_bad_example(
     assert "deny" in validate_result.output
     assert "handled 1/1" in validate_result.output
     assert "yes" in validate_result.output
+
+
+def test_acs_generate_requires_force_to_replace_output_and_ignores_strict(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("agent_control_spec_generator")
+    _patch_fake_language_model(monkeypatch)
+    run_dir = _write_synthetic_run(tmp_path)
+    out_dir = tmp_path / "acs-out"
+    args = ["acs", "generate", "--run-dir", str(run_dir), "--out", str(out_dir)]
+
+    runner = CliRunner()
+    assert runner.invoke(cli, args).exit_code == 0
+
+    refused = runner.invoke(cli, args)
+    assert refused.exit_code == 1
+    assert "--force" in refused.output
+
+    replaced = runner.invoke(cli, [*args, "--force", "--strict"])
+    assert replaced.exit_code == 0, replaced.output
+    assert "--strict/--no-strict is deprecated and ignored" in replaced.output
+    assert (out_dir / "manifest.yaml").is_file()
 
 
 def _write_policy_manifest(path: Path) -> None:
@@ -230,7 +250,10 @@ def test_acs_missing_extra_prints_install_hint(
         level: int = 0,
     ) -> Any:
         if name == "assert_ai.integrations.acs":
-            raise ModuleNotFoundError("No module named 'acs_generator'", name="acs_generator")
+            raise ModuleNotFoundError(
+                "No module named 'agent_control_spec_generator'",
+                name="agent_control_spec_generator",
+            )
         return real_import(name, globals, locals, fromlist, level)
 
     monkeypatch.setattr(builtins, "__import__", fake_import)

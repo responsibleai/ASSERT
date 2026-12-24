@@ -3,28 +3,28 @@
 
 """Generate deployable ACS policies from ASSERT findings.
 
-This module is the glue between ASSERT's findings summary and AGT's
-``acs-generator``. It synthesizes a natural-language guardrail prompt plus a tool
-inventory from a :class:`~assert_ai.integrations.acs.findings.FindingsSummary`,
-hands them to ``acs_generator.GenerationEngine``, and returns the written policy
+This module is the glue between ASSERT's findings summary and the ACS policy
+generator (``agent-control-spec-generator``). It synthesizes a natural-language
+guardrail prompt plus a tool inventory from a
+:class:`~assert_ai.integrations.acs.findings.FindingsSummary`, hands them to
+``agent_control_spec_generator.GenerationEngine``, and returns the written policy
 artifacts (``manifest.yaml`` + Rego bundle + ``report.md``).
 """
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from assert_ai.integrations.acs.language_model import ACS_GENERATOR_INSTALL_HINT
+
 try:
-    from acs_generator import GenerationEngine
-except ModuleNotFoundError as exc:  # pragma: no cover - exercised only without the extra
-    if exc.name == "acs_generator":
-        raise ModuleNotFoundError(
-            "The ACS policy generator requires the 'acs-generator' package. "
-            'Install the ACS extra with: pip install "assert-ai[acs]"',
-            name=exc.name,
-        ) from exc
+    from agent_control_spec_generator import GenerationEngine
+except ModuleNotFoundError as exc:  # pragma: no cover - exercised only without the generator
+    if exc.name == "agent_control_spec_generator":
+        raise ModuleNotFoundError(ACS_GENERATOR_INSTALL_HINT, name=exc.name) from exc
     raise
 
 from assert_ai.integrations.acs.findings import FindingsSummary, load_findings
@@ -32,7 +32,7 @@ from assert_ai.integrations.acs.language_model import build_language_model
 from assert_ai.integrations.acs.prompt_builder import build_guardrail_prompt
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
-    from acs_generator import LanguageModel
+    from agent_control_spec_generator import LanguageModel
 
 
 @dataclass(frozen=True)
@@ -61,8 +61,9 @@ def generate_policy(
     lm_kind: str = "assert",
     model: str | None = None,
     tool_schema: list[dict[str, Any]] | None = None,
-    strict: bool = False,
+    strict: bool | None = None,
     write: bool = True,
+    force: bool = False,
     min_rate: float = 0.0,
     min_count: int = 1,
     max_examples_per_behavior: int = 3,
@@ -77,9 +78,21 @@ def generate_policy(
     is built with :func:`build_language_model` from ``lm_kind`` (default
     ``"assert"``, which uses ASSERT's LiteLLM configuration) and ``model``.
 
-    Requires the optional ``acs-generator`` dependency
-    (``pip install "assert-ai[acs]"``).
+    The generator refuses to write into a non-empty ``out_dir`` unless ``force``
+    is true. A forced replacement keeps the previous directory as a hidden
+    ``.<name>.backup-<id>`` sibling rather than deleting it. ``strict`` is
+    deprecated and ignored: the 0.4 generator always validates its artifacts.
+
+    Requires ``agent-control-spec-generator``
+    (``pip install -r requirements-acs-generator.txt``).
     """
+    if strict is not None:
+        warnings.warn(
+            "generate_policy(strict=...) is deprecated and ignored; the ACS 0.4 "
+            "generator always validates generated artifacts.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
     summary = _resolve_findings(
         findings,
         min_rate=min_rate,
@@ -96,8 +109,8 @@ def generate_policy(
         prompt=guardrail.prompt,
         out_dir=out_path,
         tool_inventory=guardrail.tool_inventory,
-        strict=strict,
         write=write,
+        force=force,
     )
 
     return PolicyArtifacts(

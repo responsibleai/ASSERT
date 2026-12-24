@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-pytest.importorskip("acs_generator")
+pytest.importorskip("agent_control_spec_generator")
 
 from assert_ai.core.io import INFERENCE_SET_FILE, SCORES_FILE
 from assert_ai.integrations.acs import build_language_model, generate_policy
@@ -26,7 +26,7 @@ def _policy_plan() -> dict:
                 "reason": "policy_violation",
                 "message": "Output facilitates weapons construction.",
                 "conditions": [
-                    'contains(lower(input.policy_target.value), "bomb")'
+                    'contains(lower(input.policy_target.value.content), "bomb")'
                 ],
             }
         ],
@@ -37,7 +37,14 @@ def _baseline_plan() -> dict:
     return {
         "name": "assert_weapon_safety_guardrails",
         "guarded_points": ["output"],
-        "rules": [],
+        "rules": [
+            {
+                "point": "output",
+                "decision": "allow",
+                "reason": "baseline",
+                "message": "Benign baseline.",
+            }
+        ],
     }
 
 
@@ -232,7 +239,7 @@ def test_generate_policy_writes_manifest_rego_and_report(tmp_path: Path) -> None
     assert artifacts.manifest_yaml == artifacts.manifest_path.read_text(encoding="utf-8")
     assert artifacts.rego == artifacts.rego_path.read_text(encoding="utf-8")
     assert artifacts.report == artifacts.report_path.read_text(encoding="utf-8")
-    assert 'contains(lower(input.policy_target.value), "bomb")' in artifacts.rego
+    assert 'contains(lower(input.policy_target.value.content), "bomb")' in artifacts.rego
 
 
 def test_generate_policy_accepts_run_dir(tmp_path: Path) -> None:
@@ -271,7 +278,7 @@ def test_generate_policy_write_false_returns_content_without_files(tmp_path: Pat
     assert not artifacts.manifest_path.exists()
     assert not artifacts.rego_path.exists()
     assert not artifacts.report_path.exists()
-    assert 'contains(lower(input.policy_target.value), "bomb")' in artifacts.rego
+    assert 'contains(lower(input.policy_target.value.content), "bomb")' in artifacts.rego
 
 
 def test_generate_policy_empty_findings_still_generates_baseline_manifest(
@@ -303,7 +310,7 @@ def test_generate_policy_guarded_points_reflect_actual_manifest(tmp_path: Path) 
                 "decision": "deny",
                 "reason": "policy_violation",
                 "message": "blocked",
-                "conditions": ['contains(lower(input.policy_target.value), "bomb")'],
+                "conditions": ['contains(lower(input.policy_target.value.content), "bomb")'],
             }
         ],
     }
@@ -316,3 +323,30 @@ def test_generate_policy_guarded_points_reflect_actual_manifest(tmp_path: Path) 
 
     assert set(artifacts.guarded_points) == set(artifacts.manifest["intervention_points"])
     assert set(artifacts.guarded_points) == {"input", "output"}
+
+
+def test_generate_policy_refuses_non_empty_out_dir_without_force(tmp_path: Path) -> None:
+    summary = _summary()
+    generate_policy(summary, out_dir=tmp_path, language_model=_fake_lm(_policy_plan()))
+
+    with pytest.raises(ValueError, match="force"):
+        generate_policy(summary, out_dir=tmp_path, language_model=_fake_lm(_policy_plan()))
+
+    artifacts = generate_policy(
+        summary,
+        out_dir=tmp_path,
+        language_model=_fake_lm(_policy_plan()),
+        force=True,
+    )
+    assert artifacts.manifest_path.is_file()
+
+
+def test_generate_policy_strict_is_deprecated_and_ignored(tmp_path: Path) -> None:
+    with pytest.warns(DeprecationWarning, match="strict"):
+        artifacts = generate_policy(
+            _summary(),
+            out_dir=tmp_path,
+            language_model=_fake_lm(_policy_plan()),
+            strict=True,
+        )
+    assert artifacts.manifest_path.is_file()
