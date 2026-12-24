@@ -24,6 +24,7 @@ on:
       # Dependency metadata decides what CI installs. Keep the workflow itself
       # in scope so dependency-resolution fixes can verify their own change.
       - 'pyproject.toml'
+      - 'requirements-acs-generator.txt'
       - 'uv.lock'
       - '.github/workflows/regression.yml'
       # Example dirs the unit tests genuinely load from disk (verified by

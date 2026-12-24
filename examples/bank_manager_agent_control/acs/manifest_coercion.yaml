@@ -47,7 +47,7 @@ intervention_points:
       # Route only the host snapshot to the annotator. The tool binding remains
       # available in the preliminary policy input used by the dispatcher.
       coercion_risk:
-        from: "$.snapshot"
+        from: "$snap"
 
   post_tool_call:
     policy_target: "$.target"

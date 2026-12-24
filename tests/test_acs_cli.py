@@ -8,12 +8,11 @@ import json
 from pathlib import Path
 from typing import Any
 
-from click.testing import CliRunner
 import pytest
 import yaml
+from click.testing import CliRunner
 
 from assert_ai.cli import cli
-
 
 _PLAN = {
     "name": "t",
@@ -267,3 +266,83 @@ def test_acs_missing_extra_prints_install_hint(
     assert group_help_result.exit_code == 0, group_help_result.output
     assert result.exit_code == 1
     assert 'python -m pip install -e ".[acs]"' in result.output
+    assert "requirements-acs-generator.txt" in result.output
+    assert "git+https://github.com/responsibleai/agent-control-spec@" in result.output
+
+
+def test_acs_generate_rejects_gate_flags_with_no_validate(tmp_path: Path) -> None:
+    run_dir = _write_synthetic_run(tmp_path)
+    runner = CliRunner()
+    for flag in ("--fail-on-allow", "--require-block"):
+        result = runner.invoke(
+            cli,
+            ["acs", "generate", "--run-dir", str(run_dir), "--no-validate", flag],
+        )
+        assert result.exit_code == 1
+        assert "--no-validate" in result.output
+
+
+def test_acs_generate_gated_force_preserves_existing_output_on_validation_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("agent_control_spec_generator")
+    run_dir = _write_synthetic_run(tmp_path)
+    out_dir = tmp_path / "acs-out"
+    out_dir.mkdir()
+    existing_manifest = out_dir / "manifest.yaml"
+    existing_manifest.write_text("known-good-manifest\n", encoding="utf-8")
+
+    # Scripted policy that does not match the known-bad output, so --require-block fails.
+    from assert_ai.integrations.acs import build_language_model
+
+    non_blocking_plan = json.dumps(
+        {
+            "name": "assert_weapon_safety",
+            "guarded_points": ["output"],
+            "rules": [
+                {
+                    "point": "output",
+                    "decision": "deny",
+                    "reason": "policy_violation",
+                    "message": "Blocks nothing relevant.",
+                    "conditions": ['contains(lower(input.policy_target.value.content), "never-matches")'],
+                }
+            ],
+        }
+    )
+    monkeypatch.setattr(
+        "assert_ai.integrations.acs.generate.build_language_model",
+        lambda kind, model=None: build_language_model("fake", responses=[non_blocking_plan]),
+    )
+
+    runner = CliRunner()
+    result = runner.invoke(
+        cli,
+        [
+            "acs",
+            "generate",
+            "--run-dir",
+            str(run_dir),
+            "--out",
+            str(out_dir),
+            "--force",
+            "--require-block",
+        ],
+    )
+    assert result.exit_code == 1
+    assert existing_manifest.read_text(encoding="utf-8") == "known-good-manifest\n"
+
+
+def test_acs_generator_pin_matches_between_requirements_and_pyproject() -> None:
+    import re
+
+    repo_root = Path(__file__).resolve().parents[1]
+    req = (repo_root / "requirements-acs-generator.txt").read_text(encoding="utf-8")
+    pyproject = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    pattern = r"agent-control-spec@([0-9a-f]{40})#subdirectory=generator"
+    req_match = re.search(pattern, req)
+    pyproject_match = re.search(pattern, pyproject)
+    assert req_match is not None
+    assert pyproject_match is not None
+    assert req_match.group(1) == pyproject_match.group(1)

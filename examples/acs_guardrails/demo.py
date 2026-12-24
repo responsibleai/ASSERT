@@ -8,14 +8,13 @@ import shutil
 from pathlib import Path
 
 from assert_ai.integrations.acs import (
+    InterceptionBlocked,
     build_language_model,
     generate_policy,
     guard_target,
     validate_policy,
 )
 from assert_ai.integrations.acs.findings import summarize_findings
-from assert_ai.integrations.acs.guard import InterceptionBlocked
-
 
 PLAN = {
     "name": "assert_guardrails",

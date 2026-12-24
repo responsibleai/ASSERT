@@ -13,12 +13,18 @@ if TYPE_CHECKING:  # pragma: no cover - imported only for annotations
 
 
 _DEFAULT_ASSERT_MODEL = "azure/gpt-5.4"
+_GENERATOR_PINNED_SPEC = (
+    "agent-control-spec-generator @ "
+    "git+https://github.com/responsibleai/agent-control-spec"
+    "@b11ae38b1bd53d299789c1724f4f94f80a0c6540#subdirectory=generator"
+)
 # agent-control-spec-generator is not published on PyPI, so it cannot be an
 # assert-ai extra; it is installed from a pinned source requirement instead.
 ACS_GENERATOR_INSTALL_HINT = (
     "ACS policy generation requires the 'agent-control-spec-generator' package, "
-    "which is installed from source. Install it with: "
-    "pip install -r requirements-acs-generator.txt"
+    "which is installed from source. From an ASSERT checkout run: "
+    "pip install -r requirements-acs-generator.txt "
+    f"(or: pip install '{_GENERATOR_PINNED_SPEC}')"
 )
 _VALID_KINDS = ("assert", "openai-compatible", "fake")
 
@@ -81,7 +87,7 @@ def build_language_model(
     *,
     model: str | None = None,
     responses: list | None = None,
-) -> "LanguageModel":
+) -> LanguageModel:
     """Build a language model compatible with ``agent_control_spec_generator.GenerationEngine``."""
     normalized_kind = kind.strip().lower()
     if normalized_kind == "assert":

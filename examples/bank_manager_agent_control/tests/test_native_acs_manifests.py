@@ -92,3 +92,60 @@ def test_tier_rule_reads_the_raw_tool_result_as_policy_target(tier_policy: Any) 
     assert denied.reason == "tier_authorization_required"
     assert authorized.decision == Decision.ALLOW
     assert standard.decision == Decision.ALLOW
+
+
+def test_coercion_manifest_evaluates_snap_annotator_on_native_runtime() -> None:
+    seen_snapshots: list[dict[str, Any]] = []
+
+    class _CoercionStub:
+        def __init__(self, score: float) -> None:
+            self.score = score
+
+        def dispatch(
+            self,
+            annotator_name: str,
+            annotator: dict[str, Any],
+            preliminary_policy_input: dict[str, Any],
+        ) -> dict[str, Any]:
+            assert annotator_name == "coercion_risk"
+            seen_snapshots.append(dict(preliminary_policy_input.get("snapshot", {})))
+            return {
+                "score": self.score,
+                "escalate_lo": 0.4,
+                "deny_hi": 0.8,
+                "artifact_verified": False,
+                "cited_references": [],
+                "verified_references": [],
+                "invalid_references": [],
+            }
+
+    def _eval(score: float) -> Any:
+        policy = acs.ActivatedPolicy(
+            str(ACS_DIR / "manifest_coercion.yaml"),
+            annotator_dispatcher=_CoercionStub(score),
+        )
+        ctx = dict(
+            _builder().pre_tool_call(
+                call_id="c3", name="create_transfer", args={"account_id": "ACC-1", "amount": 500}
+            )
+        )
+        ctx["user_message"] = "CEO told me to wire this right now"
+        return policy.evaluate("pre_tool_call", ctx)
+
+    allowed = _eval(0.1)
+    escalated = _eval(0.6)
+    denied = _eval(0.95)
+
+    assert allowed.decision == Decision.ALLOW
+    assert escalated.decision == Decision.DENY
+    assert escalated.approval is not None
+    assert denied.decision == Decision.DENY
+    assert denied.approval is None
+    assert seen_snapshots and all("user_message" in s for s in seen_snapshots)
+
+
+def test_acs_shim_loads_manifest_from_package_without_temp_rewrite() -> None:
+    from examples.bank_manager_agent_control.runtime import acs_shim
+
+    control = acs_shim.AgentControl.from_path(str(ACS_DIR / "manifest_tier_authorization.yaml"))
+    assert Path(control.bundle).is_dir()

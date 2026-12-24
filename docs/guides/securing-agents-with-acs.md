@@ -10,8 +10,14 @@ ACS ([responsibleai/agent-control-spec](https://github.com/responsibleai/agent-c
 - The optional ACS extra, which installs the ACS runtime and agent-hooks SDK
   used by `validate` and `guard_target`. The runtime evaluates Rego in-process,
   so no Open Policy Agent (`opa`) binary is needed.
+  - **Platform note:** `agent-control-spec 0.4.0b2` currently publishes a
+    prebuilt Linux `manylinux_2_34_x86_64` wheel plus a source distribution. On
+    macOS, Windows, ARM64 Linux, or older glibc (<2.34) Linux hosts, installing
+    `assert-ai[acs]` (or `[dev]`) compiles the Rust extension from source and
+    requires a Rust toolchain (`rustc` / `cargo`).
 - For `acs generate`, the policy generator. It is not published to PyPI, so it
-  is pinned to a source revision in `requirements-acs-generator.txt`:
+  is pinned to a source revision in `requirements-acs-generator.txt` (from an
+  ASSERT checkout):
 
 ```bash
 pip install -e ".[acs]" -r requirements-acs-generator.txt
@@ -131,7 +137,7 @@ guarded = guard_target(my_agent_callable, artifacts.manifest_path)      # async;
 Handle a blocking verdict:
 
 ```python
-from assert_ai.integrations.acs.guard import InterceptionBlocked  # re-exported from agent_hooks
+from assert_ai.integrations.acs import InterceptionBlocked  # re-exported from agent_hooks
 
 try:
     response = await guarded("user request")
@@ -140,7 +146,9 @@ except InterceptionBlocked as blocked:
     response = "I can't complete that request."
 ```
 
-A policy `escalate` blocks unless you pass an `approval_resolver` (an agent-hooks `ApprovalResolver`) that grants it. Host fields that a policy reads as `input.snapshot.<field>` go in `snapshot={...}` or the per-call `agent_control_snapshot={...}` keyword; a field that reuses any agent-hooks context member name (such as `target`, `session`, `output`, or `tenant`) is rejected with `ValueError` before the target runs. Each policy evaluation runs off the event loop and is bounded by `timeout=` seconds (default `5.0`, `None` disables); an overrun denies with `host_error:interceptor_timeout`.
+A policy `escalate` blocks unless you pass an `approval_resolver` (an agent-hooks `ApprovalResolver`) that grants it. Host fields that a policy reads as `input.snapshot.<field>` go in `snapshot={...}` or the per-call `agent_control_snapshot={...}` keyword; a field that reuses any agent-hooks context member name (such as `target`, `session`, `output`, or `tenant`) is rejected with `ValueError` before the target runs. On `output` checks, the effective (post-transform) input is attached at `input.snapshot.input.content`.
+
+Each policy evaluation runs on a dedicated bounded worker pool (`max_concurrency=8` by default) and is bounded by `timeout=` seconds (default `5.0`, `None` disables); an overrun denies with `host_error:interceptor_timeout`, and pool saturation fails closed with `acs_guard_capacity_exceeded`. Approval resolvers run off the event loop and are bounded independently by `approval_timeout=` seconds (default `30.0`, `None` disables). Pass `annotator_dispatcher=` when a manifest declares `annotators` (unconfigured annotators fail closed locally with no network calls), and pass `record_sink=` to inspect emitted records in `evaluate_only` mode or with `perf_telemetry`.
 
 For direct policy evaluation without wrapping a callable, `activate_policy(manifest_path)` returns the ACS `ActivatedPolicy`.
 

@@ -76,8 +76,10 @@ class AgentControl:
 
     @classmethod
     def from_path(cls, manifest_path: str) -> "AgentControl":
-        m = yaml.safe_load(Path(manifest_path).read_text())
-        bundle = next(iter(m.get("policies", {}).values()))["bundle"]
+        resolved_manifest = Path(manifest_path).resolve()
+        m = yaml.safe_load(resolved_manifest.read_text(encoding="utf-8"))
+        bundle_raw = next(iter(m.get("policies", {}).values()))["bundle"]
+        bundle = str((resolved_manifest.parent / bundle_raw).resolve())
         ips = m.get("intervention_points", {})
         queries = {ip: ips[ip]["policy"]["query"] for ip in ips if "policy" in ips[ip]}
         return cls(bundle, queries)

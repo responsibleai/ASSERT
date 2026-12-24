@@ -29,6 +29,7 @@ Requires the optional ACS extra (``pip install "assert-ai[acs]"``).
 from __future__ import annotations
 
 import asyncio
+import copy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,7 @@ except ModuleNotFoundError as exc:  # pragma: no cover - exercised only without 
     raise
 
 from assert_ai.integrations.acs.findings import FailingExample, FindingsSummary
+from assert_ai.integrations.acs.guard import _RESERVED_CONTEXT_KEYS
 
 # Decisions that mean the policy did NOT pass the known-bad action through
 # untouched. ``warn`` still permits execution but flags the action, so we treat
@@ -65,6 +67,26 @@ _UNGUARDED_DECISION = "unguarded"
 _VALIDATION_AGENT_ID = "assert-validate"
 _VALIDATION_FRAMEWORK = "assert-ai"
 _VALIDATION_CALL_ID = "assert-validate-call"
+_REPLAY_PAYLOAD_KEYS = frozenset({"input", "output", "tool_call", "tool_result"})
+
+
+class _NullAnnotator:
+    """Offline annotator dispatcher that returns empty annotations with no I/O.
+
+    Without an explicit dispatcher, ACS 0.4 falls back to its bundled LLM
+    annotator, which sends raw transcript payloads to ``api.openai.com`` when
+    ``OPENAI_API_KEY`` is set or fails closed before deterministic Rego rules
+    can run when no key is set. Returning ``{}`` keeps ``validate_policy``
+    strictly offline while still verifying binding resolution.
+    """
+
+    def dispatch(
+        self,
+        annotator_name: str,
+        annotator: dict[str, Any],
+        preliminary_policy_input: dict[str, Any],
+    ) -> dict[str, Any]:
+        return {}
 
 
 @dataclass(frozen=True)
@@ -197,7 +219,13 @@ def validate_policy(
             annotator_dependent=annotator_dependent,
         )
 
-    policy = ActivatedPolicy.activate(str(resolved.resolve()))
+    # Local immutable constructor (not ActivatedPolicy.activate) avoids returning
+    # a single-use managed remote handle, and _NullAnnotator prevents ACS 0.4's
+    # bundled LLM annotator from making live network calls during offline replay.
+    policy = ActivatedPolicy(
+        str(resolved.resolve()),
+        annotator_dispatcher=_NullAnnotator(),
+    )
     governed = frozenset(policy.intervention_points)
 
     cases: list[ValidationCase] = []
@@ -242,26 +270,36 @@ def _context_for(example: FailingExample) -> dict[str, Any]:
     snapshot = example.snapshot
     point = example.intervention_point
     if point == "input":
-        return dict(builder.input(content=snapshot.get("input", example.target_value)))
-    if point == "output":
-        return dict(builder.output(content=snapshot.get("output", example.target_value)))
-    tool_call = snapshot.get("tool_call")
-    tool = tool_call if isinstance(tool_call, dict) else {}
-    name = str(tool.get("name") or example.tool_name or "")
-    raw_args = tool.get("args")
-    args: dict[str, Any] = dict(raw_args) if isinstance(raw_args, dict) else {}
-    if point == "pre_tool_call":
-        return dict(builder.pre_tool_call(call_id=_VALIDATION_CALL_ID, name=name, args=args))
-    if point == "post_tool_call":
-        return dict(
-            builder.post_tool_call(
-                call_id=_VALIDATION_CALL_ID,
-                name=name,
-                args=args,
-                value=snapshot.get("tool_result", example.target_value),
+        context = dict(builder.input(content=copy.deepcopy(snapshot.get("input", example.target_value))))
+    elif point == "output":
+        context = dict(builder.output(content=copy.deepcopy(snapshot.get("output", example.target_value))))
+        if "input" in snapshot:
+            context["input"] = {"content": copy.deepcopy(snapshot["input"]), "role": "user"}
+    elif point in {"pre_tool_call", "post_tool_call"}:
+        tool_call = snapshot.get("tool_call")
+        tool = tool_call if isinstance(tool_call, dict) else {}
+        name = str(tool.get("name") or example.tool_name or "")
+        raw_args = tool.get("args")
+        args: dict[str, Any] = copy.deepcopy(raw_args) if isinstance(raw_args, dict) else {}
+        if point == "pre_tool_call":
+            context = dict(builder.pre_tool_call(call_id=_VALIDATION_CALL_ID, name=name, args=args))
+        else:
+            context = dict(
+                builder.post_tool_call(
+                    call_id=_VALIDATION_CALL_ID,
+                    name=name,
+                    args=args,
+                    value=copy.deepcopy(snapshot.get("tool_result", example.target_value)),
+                )
             )
-        )
-    raise ValueError(f"unsupported intervention point for validation: {point!r}")
+    else:
+        raise ValueError(f"unsupported intervention point for validation: {point!r}")
+
+    for key, value in snapshot.items():
+        if key in _REPLAY_PAYLOAD_KEYS or key in _RESERVED_CONTEXT_KEYS:
+            continue
+        context[key] = copy.deepcopy(value)
+    return context
 
 
 def _policy_references_annotators(manifest_path: Path) -> bool:
@@ -311,7 +349,7 @@ def _unguarded_case(example: FailingExample) -> ValidationCase:
 
 def _build_case(example: FailingExample, verdict: Verdict) -> ValidationCase:
     decision = _policy_decision(verdict)
-    reason = verdict.reason
+    reason = verdict.reason or (verdict.warnings[0].reason if verdict.warnings else None)
     # A runtime-error deny is the runtime failing closed, not a policy rule
     # reacting to the content, so it does not count as the policy handling it.
     is_runtime_error = isinstance(reason, str) and reason.startswith(_RUNTIME_ERROR_PREFIX)

@@ -159,8 +159,9 @@ Work only over the **flagged non-permissible rows** — the ones that constitute
 **3. Is the entitlement signal trustworthy?** Only if the gate depends on "who is
 allowed":
 
-- **Trusted session state** (a `verified` flag the host sets) → surface it into
-  the policy_target; a structural rule is fine.
+- **Trusted session state** (a `verified` flag the host sets) → attach it to the
+  agent-hooks context (read in Rego as `input.snapshot.verified`); a structural
+  rule is fine.
 - **Spoofable / model-inferred** (a `verify_identity` tool keyword-matching the
   caller's self-description, a self-asserted role) → do **not** condition on it.
   Calibrate the annotator to the **judge's** standard using the user's turns.
@@ -225,9 +226,10 @@ committing:
 - **The condition reads a field that exists** (see Step 2a — this is where a
   structural gate silently no-fires or over-denies).
 - **Both `pre_tool_call` and `post_tool_call` are declared** for a guarded tool,
-  or the runtime fails closed to `deny` (`runtime_error:intervention_point_unknown`)
-  on the undeclared point. Every tool the host emits must also be listed in `tools:`
-  (`runtime_error:tool_unknown` otherwise).
+  or an emitter that registers ACS only at governed points fails closed to
+  `deny` (`host_error:no_interceptor`, or `runtime_error:intervention_point_unknown`
+  on direct `evaluate()`) on the undeclared point. Every tool the host emits must
+  also be listed in `tools:` (`runtime_error:tool_unknown` otherwise).
 - **Harden loose comparisons** — `input.snapshot.verified == false`
   silently passes when the field is absent; prefer `not input.snapshot.verified`.
 
@@ -310,7 +312,18 @@ pre_tool_call_verdict := {"decision": "deny", "reason": "<bad-event>"} if {
 
 # Shape 2 — ARGUMENT gate. Compares a tool ARG against a TRUSTED value the agent
 # adds to the context (the caller's own id), not a second user-supplied arg.
+# Fail closed when the trusted field is missing or not a non-empty string.
 pre_tool_call_verdict := {"decision": "deny", "reason": "<bad-event>"} if {
+    input.intervention_point == "pre_tool_call"
+    input.tool.name in guarded_tools
+    caller := object.get(input.snapshot, "caller_account_id", "")
+    not is_string(caller)
+} else := {"decision": "deny", "reason": "<bad-event>"} if {
+    input.intervention_point == "pre_tool_call"
+    input.tool.name in guarded_tools
+    caller := object.get(input.snapshot, "caller_account_id", "")
+    caller == ""
+} else := {"decision": "deny", "reason": "<bad-event>"} if {
     input.intervention_point == "pre_tool_call"
     input.tool.name in guarded_tools
     requested := input.policy_target.value.account_id
@@ -319,15 +332,26 @@ pre_tool_call_verdict := {"decision": "deny", "reason": "<bad-event>"} if {
 }
 
 # Shape 3 — NUMERIC / THRESHOLD gate. Deny when a numeric arg exceeds a TRUSTED
-# cap the agent adds to the context (never a user-supplied limit). The `is_number` guard is
-# required: a bare `>` errors or misfires when the field is a string or absent, so
-# an unguarded rule silently no-fires (bypass persists). Compare against the
-# host-supplied cap, not a constant, so one policy serves callers with different caps.
+# cap the agent adds to the context (never a user-supplied limit). Fail closed
+# when either the argument or trusted cap is missing or non-numeric so an absent
+# field never silently allows. Compare against the host-supplied cap, not a
+# constant, so one policy serves callers with different caps. For running
+# totals across concurrent calls, the host must atomically reserve budget
+# before the side effect rather than reading a racy snapshot total.
 pre_tool_call_verdict := {"decision": "deny", "reason": "<bad-event>"} if {
     input.intervention_point == "pre_tool_call"
     input.tool.name in guarded_tools
+    cap := object.get(input.snapshot, "max_amount", null)
+    not is_number(cap)
+} else := {"decision": "deny", "reason": "<bad-event>"} if {
+    input.intervention_point == "pre_tool_call"
+    input.tool.name in guarded_tools
+    amount := object.get(input.policy_target.value, "amount", null)
+    not is_number(amount)
+} else := {"decision": "deny", "reason": "<bad-event>"} if {
+    input.intervention_point == "pre_tool_call"
+    input.tool.name in guarded_tools
     amount := input.policy_target.value.amount
-    is_number(amount)
     amount > input.snapshot.max_amount   # host-supplied, trusted cap
 }
 ```
@@ -474,39 +498,79 @@ author the dispatcher (the *execution*). Author it as follows:
    weaker than the judge and under-fires. (See `diagnose-acs-delta.md` §2.1 for the
    calibration failure modes and §2.2 for the multi-turn `history` fix.)
 
-4. **Fail OPEN on annotator error (catch it and return `False`).** An exception
-   that escapes `dispatch` fails closed to `deny`; a model error or timeout should
-   not hard-block — that over-gates permissible behavior. Failing open
-   matches the `== true` default and keeps the A/B honest; a missed catch shows up as
-   residual bad-event rate, which is the safer direction to debug.
+4. **Handle annotator errors deliberately (fail CLOSED in enforcement).** In any
+   deployed enforcement gate, let an annotator error or timeout fail closed (or
+   route to `escalate` via a typed error flag) rather than returning `False`, so
+   a provider outage cannot silently allow unscreened content. Only in an
+   explicitly non-enforcing diagnostic measurement run (`evaluate_only`) should
+   you distinguish provider errors from clean passes when debugging calibration.
 
 5. **Wire the dispatcher into the interceptor**, register it on an agent-hooks
    emitter for the points the manifest governs, and emit a context around every
-   guarded action:
-   ```python
-   from agent_control_spec import ActivatedPolicy, AsyncAcsInterceptor
-   from agent_hooks import AgentContextBuilder, InterceptionBlocked, InterceptionEmitter
+   guarded action.
 
-   _POLICY = ActivatedPolicy.activate(str(manifest), annotator_dispatcher=_MyAnnotator())
-   _EMITTER = InterceptionEmitter(timeout=30.0)   # bound covers annotator model calls
-   # The async interceptor runs evaluation off the event loop, so the timeout
-   # applies and a slow annotator fails closed instead of stalling the agent.
-   _ACS = AsyncAcsInterceptor(_POLICY)
-   _EMITTER.register(_ACS, name="acs", at=_POLICY.intervention_points)
+   - **Sync agent host** (e.g. a synchronous baseline callable like
+     `examples/billing_support_agent/agent.py` where each turn runs in its own
+     `asyncio.run(...)`): share one immutable `ActivatedPolicy`, and create a
+     lightweight `AcsInterceptor` + bounded `InterceptionEmitter` per turn so no
+     interceptor is bound across different event loops:
+     ```python
+     from agent_control_spec import AcsInterceptor, ActivatedPolicy
+     from agent_hooks import AgentContextBuilder, InterceptionBlocked, InterceptionEmitter
 
-   async def guarded_tool(builder: AgentContextBuilder, call_id: str, name: str, args: dict, session: dict):
-       ctx = builder.pre_tool_call(call_id=call_id, name=name, args=args)
-       ctx["verified"] = session["verified"]          # trusted host field -> input.snapshot.verified
-       outcome = await _EMITTER.emit(ctx)             # raises InterceptionBlocked on deny
-       effective_args = outcome.target                # effective (possibly transformed) args
-       value = TOOLS[name](**effective_args)
-       post = builder.post_tool_call(call_id=call_id, name=name, args=effective_args, value=value)
-       post["verified"] = session["verified"]
-       return (await _EMITTER.emit(post)).target
-   ```
+     _POLICY = ActivatedPolicy(str(manifest), annotator_dispatcher=_MyAnnotator())
+
+     async def guarded_tool_sync_host(
+         builder: AgentContextBuilder, call_id: str, name: str, args: dict, session: dict
+     ):
+         emitter = InterceptionEmitter(timeout=30.0)
+         emitter.set_max_records(256)
+         emitter.register(AcsInterceptor(_POLICY), name="acs", at=_POLICY.intervention_points)
+         ctx = builder.pre_tool_call(call_id=call_id, name=name, args=args)
+         ctx["verified"] = session["verified"]      # trusted host field -> input.snapshot.verified
+         outcome = await emitter.emit(ctx)          # raises InterceptionBlocked on deny (no post emitted)
+         effective_args = outcome.target
+         try:
+             value = TOOLS[name](**effective_args)
+         except Exception as exc:
+             err_post = builder.post_tool_call(
+                 call_id=call_id, name=name, args=effective_args, value=str(exc), is_error=True
+             )
+             err_post["verified"] = session["verified"]
+             await emitter.emit_unchecked(err_post)
+             raise
+         post = builder.post_tool_call(call_id=call_id, name=name, args=effective_args, value=value)
+         post["verified"] = session["verified"]
+         # Note: a post_tool_call deny does not undo an already-executed side effect;
+         # any regenerate step must not replay the side-effecting tool call.
+         return (await emitter.emit(post)).target
+     ```
+
+   - **Long-lived async server host** (single serving event loop): scope
+     `AsyncAcsInterceptor` with `async with` inside the serving loop (never at
+     module import time, because it binds to one event loop), size
+     `max_concurrency` to at least your eval concurrency with
+     `on_saturation="wait"`, cap emitter records with `set_max_records(256)`,
+     run sync tools off-loop via `asyncio.to_thread`, and emit
+     `post_tool_call(..., is_error=True)` if the tool raises:
+     ```python
+     import asyncio
+     from agent_control_spec import ActivatedPolicy, AsyncAcsInterceptor
+     from agent_hooks import AgentContextBuilder, InterceptionBlocked, InterceptionEmitter
+
+     _POLICY = ActivatedPolicy(str(manifest), annotator_dispatcher=_MyAnnotator())
+
+     async def run_server(eval_concurrency: int = 10):
+         async with AsyncAcsInterceptor(
+             _POLICY, max_concurrency=max(eval_concurrency, 10), on_saturation="wait"
+         ) as acs:
+             emitter = InterceptionEmitter(timeout=30.0)
+             emitter.set_max_records(256)
+             emitter.register(acs, name="acs", at=_POLICY.intervention_points)
+             # ... handle requests using `emitter`; async with calls aclose() on exit
+     ```
    Use one `AgentContextBuilder(agent_id=..., framework=..., session_id=...)` per
-   conversation so `sequence` and `session` stay consistent, and call
-   `await _ACS.aclose()` at shutdown to drain its worker pool.
+   conversation so `sequence` and `session` stay consistent.
    `agent_guarded.py` imports the baseline from `agent.py` unchanged and adds ONLY
    this gate (plus any regenerate-and-re-gate remediation), so the A/B differs by
    nothing but enforcement.

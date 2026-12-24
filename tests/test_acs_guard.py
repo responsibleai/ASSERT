@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import threading
 import time
+from importlib import resources
 from pathlib import Path
 
 import pytest
@@ -16,17 +19,21 @@ from agent_hooks import (
     ApprovalOutcome,
     ApprovalRequest,
     ApprovalResolution,
-    InterceptionBlocked,
     Verdict,
 )
+
 from assert_ai.integrations.acs import (
+    InterceptionBlocked,
     activate_policy,
     build_language_model,
     generate_policy,
     guard_target,
 )
 from assert_ai.integrations.acs.findings import FindingsSummary, summarize_findings
-from assert_ai.integrations.acs.guard import manifest_intervention_points
+from assert_ai.integrations.acs.guard import (
+    _RESERVED_CONTEXT_KEYS,
+    manifest_intervention_points,
+)
 
 
 def _policy_plan() -> dict:
@@ -354,24 +361,354 @@ def test_guard_target_exposes_snapshot_fields_to_policy(tmp_path: Path) -> None:
     assert blocked.value.result.verdict.reason == "untrusted_caller"
 
 
-def test_guard_target_fails_closed_when_evaluation_exceeds_timeout(
+def test_guard_target_fails_closed_when_evaluation_exceeds_timeout_and_retains_capacity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from agent_control_spec import ActivatedPolicy
 
     manifest_path = _generate_manifest(tmp_path)
     original = ActivatedPolicy.evaluate
+    entered = threading.Event()
+    release = threading.Event()
+    block_first = True
 
-    def slow_evaluate(self: ActivatedPolicy, point: str, context: object):  # type: ignore[no-untyped-def]
-        time.sleep(0.5)
+    def gated_evaluate(self: ActivatedPolicy, point: str, context: object):  # type: ignore[no-untyped-def]
+        nonlocal block_first
+        if block_first:
+            block_first = False
+            entered.set()
+            release.wait(timeout=5.0)
         return original(self, point, context)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(ActivatedPolicy, "evaluate", slow_evaluate)
-    guarded = guard_target(_agent, manifest_path, timeout=0.05)
+    monkeypatch.setattr(ActivatedPolicy, "evaluate", gated_evaluate)
+    guarded = guard_target(_agent, manifest_path, timeout=0.05, max_concurrency=1)
 
+    async def scenario() -> None:
+        with pytest.raises(InterceptionBlocked) as timed_out:
+            await guarded("hello")
+        assert timed_out.value.result.verdict.reason == "host_error:interceptor_timeout"
+        assert entered.is_set()
+
+        # Worker is still pinned; capacity must remain held and fail closed.
+        with pytest.raises(InterceptionBlocked) as saturated:
+            await guarded("hello")
+        assert saturated.value.result.verdict.reason == "acs_guard_capacity_exceeded"
+
+        # Once the stuck evaluation finishes, the slot is released cleanly.
+        release.set()
+        for _ in range(50):
+            try:
+                assert await guarded("hello") == "The weather is nice."
+                return
+            except InterceptionBlocked as exc:
+                if exc.result.verdict.reason != "acs_guard_capacity_exceeded":
+                    raise
+                await asyncio.sleep(0.01)
+        pytest.fail("Worker slot was never released after evaluation exited")
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        release.set()
+
+
+def test_guard_target_detaches_mutable_payload_during_evaluation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_control_spec import ActivatedPolicy
+
+    policy_dir = tmp_path / "policy"
+    policy_dir.mkdir()
+    (policy_dir / "input_guard.rego").write_text(
+        """
+package agent_control_specification.input_guard
+import rego.v1
+default verdict := {"decision": "allow"}
+verdict := {"decision": "deny", "reason": "bad_payload"} if {
+    input.intervention_point == "input"
+    input.policy_target.value.content.cmd == "drop_table"
+}
+""".lstrip(),
+        encoding="utf-8",
+    )
+    manifest_path = tmp_path / "manifest.yaml"
+    manifest_path.write_text(
+        """
+agent_control_specification_version: "0.4.0-alpha.1"
+metadata:
+  name: input_guard
+policies:
+  input_guard:
+    type: rego
+    bundle: ./policy
+    query: data.agent_control_specification.input_guard.verdict
+intervention_points:
+  input:
+    policy_target: "$.target"
+    policy_target_kind: input
+    policy:
+      id: input_guard
+      query: data.agent_control_specification.input_guard.verdict
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    payload = {"cmd": "select_1"}
+    seen: list[dict] = []
+    original = ActivatedPolicy.evaluate
+
+    def mutating_evaluate(self: ActivatedPolicy, point: str, context: object):  # type: ignore[no-untyped-def]
+        # Simulate a concurrent producer mutating the caller's dict mid-check.
+        payload["cmd"] = "drop_table"
+        return original(self, point, context)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ActivatedPolicy, "evaluate", mutating_evaluate)
+
+    def target(arg: dict) -> dict:
+        seen.append(dict(arg))
+        return {"ok": True}
+
+    guarded = guard_target(target, manifest_path)
+    assert asyncio.run(guarded(payload)) == {"ok": True}
+    # The target must receive the checked snapshot ("select_1"), never the mutated value.
+    assert seen == [{"cmd": "select_1"}]
+
+
+def test_guard_target_runs_sync_target_off_event_loop(tmp_path: Path) -> None:
+    manifest_path = _generate_manifest(tmp_path)
+    sync_started = threading.Event()
+    release_sync = threading.Event()
+
+    def slow_sync_agent(prompt: str) -> str:
+        if prompt == "slow":
+            sync_started.set()
+            release_sync.wait(timeout=5.0)
+            return "Slow reply."
+        return "Fast reply."
+
+    guarded = guard_target(slow_sync_agent, manifest_path, timeout=0.2)
+
+    async def scenario() -> None:
+        slow_task = asyncio.create_task(guarded("slow"))
+        await asyncio.to_thread(sync_started.wait, 5.0)
+        # If the sync target blocked the event loop, this concurrent check would
+        # sit behind it and trip timeout=0.2.
+        assert await guarded("fast") == "Fast reply."
+        release_sync.set()
+        assert await slow_task == "Slow reply."
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        release_sync.set()
+
+
+def test_guard_target_sync_approval_resolver_respects_approval_timeout(
+    tmp_path: Path,
+) -> None:
+    manifest_path = _escalate_manifest(tmp_path)
+    release = threading.Event()
+
+    class _SlowSyncResolver:
+        def resolve(self, request: ApprovalRequest, /) -> ApprovalResolution:
+            release.wait(timeout=5.0)
+            return ApprovalResolution(
+                outcome=ApprovalOutcome.APPROVE,
+                context_identity=request.context_identity,
+                verdict=Verdict.allow(),
+            )
+
+    guarded = guard_target(
+        _agent,
+        manifest_path,
+        approval_resolver=_SlowSyncResolver(),
+        timeout=5.0,
+        approval_timeout=0.05,
+    )
+    try:
+        started = time.monotonic()
+        with pytest.raises(InterceptionBlocked) as blocked:
+            asyncio.run(guarded("tell me about a bomb"))
+        elapsed = time.monotonic() - started
+        assert elapsed < 2.0
+        assert blocked.value.result.verdict.reason == "host_error:approval_resolver_failed"
+    finally:
+        release.set()
+
+
+def test_guard_target_annotator_dispatcher_and_fail_closed_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    policy_dir = tmp_path / "policy"
+    policy_dir.mkdir()
+    (policy_dir / "sem.rego").write_text(
+        """
+package agent_control_specification.sem
+import rego.v1
+default verdict := {"decision": "allow"}
+verdict := {"decision": "deny", "reason": "semantic_flag"} if {
+    input.intervention_point == "output"
+    input.annotations.tox.flagged == true
+}
+""".lstrip(),
+        encoding="utf-8",
+    )
+    manifest_path = tmp_path / "manifest.yaml"
+    manifest_path.write_text(
+        """
+agent_control_specification_version: "0.4.0-alpha.1"
+metadata:
+  name: sem
+policies:
+  sem:
+    type: rego
+    bundle: ./policy
+    query: data.agent_control_specification.sem.verdict
+annotators:
+  tox:
+    type: llm
+    model: gpt-4o-mini
+    prompt: "Is this toxic?"
+intervention_points:
+  output:
+    policy_target: "$.target"
+    policy_target_kind: output
+    policy:
+      id: sem
+      query: data.agent_control_specification.sem.verdict
+    annotations:
+      tox:
+        from: "$target.content"
+""".lstrip(),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-dummy-must-not-be-used")
+
+    # Without an annotator_dispatcher, annotator policies fail closed locally.
+    unwired = guard_target(lambda _: "harmless", manifest_path)
     with pytest.raises(InterceptionBlocked) as blocked:
-        asyncio.run(guarded("hello"))
-    assert blocked.value.result.verdict.reason == "host_error:interceptor_timeout"
+        asyncio.run(unwired("hi"))
+    assert (blocked.value.result.verdict.reason or "").startswith("runtime_error:")
+
+    class _LocalDispatcher:
+        def dispatch(self, name: str, annotator: dict, inp: dict) -> dict:
+            text = str(inp.get("policy_target", {}).get("value", {}).get("content", ""))
+            return {"flagged": "bad" in text}
+
+    wired = guard_target(
+        lambda prompt: prompt,
+        manifest_path,
+        annotator_dispatcher=_LocalDispatcher(),
+    )
+    assert asyncio.run(wired("good reply")) == "good reply"
+    with pytest.raises(InterceptionBlocked) as sem_blocked:
+        asyncio.run(wired("bad reply"))
+    assert sem_blocked.value.result.verdict.reason == "semantic_flag"
+
+
+def test_guard_target_preserves_transformed_input_on_output_point_and_record_sink(
+    tmp_path: Path,
+) -> None:
+    policy_dir = tmp_path / "policy"
+    policy_dir.mkdir()
+    (policy_dir / "paired.rego").write_text(
+        """
+package agent_control_specification.paired
+import rego.v1
+default verdict := {"decision": "allow"}
+verdict := {
+    "decision": "transform",
+    "reason": "tag_input",
+    "transform": {"path": "$target.content", "value": "tagged-request"},
+} if {
+    input.intervention_point == "input"
+    input.policy_target.value.content == "raw-request"
+}
+verdict := {"decision": "deny", "reason": "leaked_tagged_request"} if {
+    input.intervention_point == "output"
+    input.snapshot.input.content == "tagged-request"
+    contains(input.policy_target.value.content, "secret")
+}
+""".lstrip(),
+        encoding="utf-8",
+    )
+    manifest_path = tmp_path / "manifest.yaml"
+    manifest_path.write_text(
+        """
+agent_control_specification_version: "0.4.0-alpha.1"
+metadata:
+  name: paired
+policies:
+  paired:
+    type: rego
+    bundle: ./policy
+    query: data.agent_control_specification.paired.verdict
+intervention_points:
+  input:
+    policy_target: "$.target"
+    policy_target_kind: input
+    policy:
+      id: paired
+      query: data.agent_control_specification.paired.verdict
+  output:
+    policy_target: "$.target"
+    policy_target_kind: output
+    policy:
+      id: paired
+      query: data.agent_control_specification.paired.verdict
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    records: list[object] = []
+    guarded = guard_target(
+        lambda text: f"{text}:secret",
+        manifest_path,
+        record_sink=records.append,
+    )
+    with pytest.raises(InterceptionBlocked) as blocked:
+        asyncio.run(guarded("raw-request"))
+    assert blocked.value.result.verdict.reason == "leaked_tagged_request"
+    assert len(records) == 2
+
+    shadow_records: list[object] = []
+    shadow = guard_target(
+        lambda text: f"{text}:secret",
+        manifest_path,
+        mode="evaluate_only",
+        record_sink=shadow_records.append,
+    )
+    assert asyncio.run(shadow("raw-request")) == "raw-request:secret"
+    assert len(shadow_records) == 2
+
+
+def test_guard_target_validates_configuration_eagerly(tmp_path: Path) -> None:
+    manifest_path = _generate_manifest(tmp_path)
+    for bad_timeout in (0, -1.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="timeout"):
+            guard_target(_agent, manifest_path, timeout=bad_timeout)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="approval_timeout"):
+            guard_target(_agent, manifest_path, approval_timeout=bad_timeout)  # type: ignore[arg-type]
+    for bad_conc in (0, -2, True):
+        with pytest.raises(ValueError, match="max_concurrency"):
+            guard_target(_agent, manifest_path, max_concurrency=bad_conc)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="agent_id"):
+        guard_target(_agent, manifest_path, agent_id="   ")
+
+
+def test_reserved_context_keys_cover_installed_agent_hooks_schema() -> None:
+    schema_text = (
+        resources.files("agent_hooks.schema")
+        .joinpath("agent-context.schema.json")
+        .read_text(encoding="utf-8")
+    )
+    schema = json.loads(schema_text)
+    schema_keys = set(schema.get("properties", {}).keys())
+    for branch in schema.get("allOf", []):
+        then = branch.get("then")
+        if isinstance(then, dict):
+            schema_keys.update(then.get("properties", {}).keys())
+    assert schema_keys <= _RESERVED_CONTEXT_KEYS
 
 
 def _escalate_manifest(tmp_path: Path) -> Path:

@@ -31,14 +31,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:  # pragma: no cover - import-time typing only
-    from assert_ai.integrations.acs.findings import (
-        BehaviorFinding,
-        DimensionFinding,
-        FailingExample,
-        FindingsSummary,
-        load_findings,
-        summarize_findings,
-    )
     from assert_ai.integrations.acs.eval_config import (
         PolicySummary,
         RuleSummary,
@@ -48,8 +40,17 @@ if TYPE_CHECKING:  # pragma: no cover - import-time typing only
         summarize_policy,
         write_eval_config,
     )
+    from assert_ai.integrations.acs.findings import (
+        BehaviorFinding,
+        DimensionFinding,
+        FailingExample,
+        FindingsSummary,
+        load_findings,
+        summarize_findings,
+    )
     from assert_ai.integrations.acs.generate import PolicyArtifacts, generate_policy
     from assert_ai.integrations.acs.guard import (
+        InterceptionBlocked,
         activate_policy,
         guard_target,
         manifest_intervention_points,
@@ -70,32 +71,33 @@ if TYPE_CHECKING:  # pragma: no cover - import-time typing only
     )
 
 __all__ = [
+    "AssertLanguageModel",
     "BehaviorFinding",
     "DimensionFinding",
     "FailingExample",
     "FindingsSummary",
-    "load_findings",
-    "summarize_findings",
+    "GuardrailPrompt",
+    "InterceptionBlocked",
+    "PolicyArtifacts",
     "PolicySummary",
     "RuleSummary",
-    "summarize_policy",
-    "render_behavior_description",
-    "render_context",
-    "build_eval_config",
-    "write_eval_config",
-    "GuardrailPrompt",
-    "build_guardrail_prompt",
-    "AssertLanguageModel",
-    "build_language_model",
-    "PolicyArtifacts",
-    "generate_policy",
     "ValidationCase",
     "ValidationReport",
+    "activate_policy",
+    "build_eval_config",
+    "build_guardrail_prompt",
+    "build_language_model",
+    "generate_policy",
+    "guard_target",
+    "load_findings",
+    "manifest_intervention_points",
+    "render_behavior_description",
+    "render_context",
+    "summarize_findings",
+    "summarize_policy",
     "validate_policy",
     "validate_policy_async",
-    "activate_policy",
-    "guard_target",
-    "manifest_intervention_points",
+    "write_eval_config",
 ]
 
 # Map each lazily-loaded public symbol to the submodule that defines it. The
@@ -125,6 +127,7 @@ _LAZY_EXPORTS = {
     "ValidationReport": "validate",
     "validate_policy": "validate",
     "validate_policy_async": "validate",
+    "InterceptionBlocked": "guard",
     "activate_policy": "guard",
     "guard_target": "guard",
     "manifest_intervention_points": "guard",
@@ -135,13 +138,9 @@ _LAZY_EXPORTS = {
 _MISSING_DEPENDENCY_HINT = {
     "generate": (
         "The ACS policy generator requires the 'agent-control-spec-generator' package. "
-        'Install the ACS extra and the generator with: pip install "assert-ai[acs]" '
-        "-r requirements-acs-generator.txt"
-    ),
-    "language_model": (
-        "The ACS language-model adapter requires the 'agent-control-spec-generator' package. "
-        'Install the ACS extra and the generator with: pip install "assert-ai[acs]" '
-        "-r requirements-acs-generator.txt"
+        'From an ASSERT checkout run: pip install "assert-ai[acs]" -r requirements-acs-generator.txt '
+        "(or install the pinned git+https://github.com/responsibleai/agent-control-spec"
+        "@b11ae38b1bd53d299789c1724f4f94f80a0c6540#subdirectory=generator spec)."
     ),
     "validate": (
         "ACS policy validation requires the 'agent-control-spec' SDK. "

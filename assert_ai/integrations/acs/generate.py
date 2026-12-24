@@ -57,7 +57,7 @@ def generate_policy(
     findings: FindingsSummary | str | Path,
     *,
     out_dir: str | Path,
-    language_model: "LanguageModel | None" = None,
+    language_model: LanguageModel | None = None,
     lm_kind: str = "assert",
     model: str | None = None,
     tool_schema: list[dict[str, Any]] | None = None,

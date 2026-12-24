@@ -269,28 +269,9 @@ def _load_acs():
     ``tests/test_native_acs_manifests.py``); this example drives them through
     its ``acs_shim`` host so the agent loop keeps one tool-dispatch surface.
     """
-    import acs_shim
+    from .runtime import acs_shim
 
     return acs_shim.AgentControl, acs_shim.AgentControlBlocked, acs_shim.EnforcementMode
-
-
-def _manifest_with_absolute_bundle(manifest: Path) -> Path:
-    """Rewrite ``bundle: ./<dir>`` to an absolute path so it resolves from any working directory."""
-    import tempfile
-
-    source = manifest.read_text(encoding="utf-8")
-    rewritten = re.sub(
-        r"^(\s*bundle:\s*)\./?(\S+)\s*$",
-        lambda m: f"{m.group(1)}{(manifest.parent / m.group(2)).resolve().as_posix()}",
-        source,
-        count=1,
-        flags=re.MULTILINE,
-    )
-    tmp = Path(tempfile.gettempdir()) / "acs_tier_authz"
-    tmp.mkdir(parents=True, exist_ok=True)
-    out = tmp / manifest.name
-    out.write_text(rewritten, encoding="utf-8")
-    return out
 
 
 def _new_host_state() -> dict:
@@ -416,7 +397,7 @@ async def _run_acs_arm_traced(message: str, arm: str) -> dict:
     from contextlib import AsyncExitStack
 
     agent_control, blocked_cls, mode_cls = _load_acs()
-    control = agent_control.from_path(str(_manifest_with_absolute_bundle(ACS_MANIFEST)))
+    control = agent_control.from_path(str(ACS_MANIFEST))
     state = _new_host_state()
     mode = getattr(mode_cls, "ENFORCE", "enforce")
     case_id = uuid.uuid4().hex[:12]
