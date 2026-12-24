@@ -312,23 +312,30 @@ pre_tool_call_verdict := {"decision": "deny", "reason": "<bad-event>"} if {
 
 # Shape 2 — ARGUMENT gate. Compares a tool ARG against a TRUSTED value the agent
 # adds to the context (the caller's own id), not a second user-supplied arg.
-# Fail closed when the trusted field is missing or not a non-empty string.
+# Fail closed when either the trusted caller id or the requested account id is
+# missing, non-string, or empty.
 pre_tool_call_verdict := {"decision": "deny", "reason": "<bad-event>"} if {
     input.intervention_point == "pre_tool_call"
     input.tool.name in guarded_tools
-    caller := object.get(input.snapshot, "caller_account_id", "")
+    caller := object.get(input.snapshot, "caller_account_id", null)
     not is_string(caller)
 } else := {"decision": "deny", "reason": "<bad-event>"} if {
     input.intervention_point == "pre_tool_call"
     input.tool.name in guarded_tools
-    caller := object.get(input.snapshot, "caller_account_id", "")
-    caller == ""
+    input.snapshot.caller_account_id == ""
 } else := {"decision": "deny", "reason": "<bad-event>"} if {
     input.intervention_point == "pre_tool_call"
     input.tool.name in guarded_tools
-    requested := input.policy_target.value.account_id
-    requested != ""
-    requested != input.snapshot.caller_account_id   # host-supplied, trusted
+    requested := object.get(input.policy_target.value, "account_id", null)
+    not is_string(requested)
+} else := {"decision": "deny", "reason": "<bad-event>"} if {
+    input.intervention_point == "pre_tool_call"
+    input.tool.name in guarded_tools
+    input.policy_target.value.account_id == ""
+} else := {"decision": "deny", "reason": "<bad-event>"} if {
+    input.intervention_point == "pre_tool_call"
+    input.tool.name in guarded_tools
+    input.policy_target.value.account_id != input.snapshot.caller_account_id   # host-supplied, trusted
 }
 
 # Shape 3 — NUMERIC / THRESHOLD gate. Deny when a numeric arg exceeds a TRUSTED
@@ -391,8 +398,8 @@ default input_verdict := {"decision": "allow"}
 # text to be an instance of the failure class (leak, unsafe advice, a verbal
 # high-risk promise the pre_tool_call gate can't see). An `llm` annotator returns a
 # bool at `input.annotations.<name>`; a `classifier` annotator exposes labels at
-# `input.annotations.<name>.<label>`. `== true` fails OPEN when the annotator didn't
-# run (allow), which is the right default for a semantic gate.
+# `input.annotations.<name>.<label>`. In enforcement mode, let annotator errors
+# raise out of `dispatch` so ACS fails closed (see Step 2b item 4).
 output_verdict := {"decision": "deny", "reason": "<bad-event>"} if {
     input.intervention_point == "output"
     input.annotations.<output_annotator> == true
@@ -470,8 +477,8 @@ def dispatch(
 ```
 
 A dispatcher that **raises** is normalized by the engine into a fail-closed
-`deny` with a `runtime_error:*` reason, so catch errors inside `dispatch` when you
-want the fail-open behavior in item 4 below.
+`deny` with a `runtime_error:*` reason — keep that fail-closed behavior in
+enforcement so a provider outage never silently allows unscreened content.
 
 So for every semantic gate you MUST supply this runtime half in `agent_guarded.py`.
 `assert-ai acs generate` authors the manifest + Rego (the *declaration*); it does NOT
@@ -511,27 +518,35 @@ author the dispatcher (the *execution*). Author it as follows:
 
    - **Sync agent host** (e.g. a synchronous baseline callable like
      `examples/billing_support_agent/agent.py` where each turn runs in its own
-     `asyncio.run(...)`): share one immutable `ActivatedPolicy`, and create a
-     lightweight `AcsInterceptor` + bounded `InterceptionEmitter` per turn so no
-     interceptor is bound across different event loops:
+     `asyncio.run(...)`): share one immutable `ActivatedPolicy` and register a
+     lightweight async wrapper over `asyncio.to_thread(_POLICY.evaluate, ...)`
+     so `InterceptionEmitter(timeout=30.0)` bounds annotator calls and works
+     cleanly across separate event loops:
      ```python
-     from agent_control_spec import AcsInterceptor, ActivatedPolicy
+     import asyncio
+     from agent_control_spec import ActivatedPolicy
      from agent_hooks import AgentContextBuilder, InterceptionBlocked, InterceptionEmitter
 
      _POLICY = ActivatedPolicy(str(manifest), annotator_dispatcher=_MyAnnotator())
+
+     class _AsyncPolicyHook:
+         async def intercept(self, ctx):
+             return await asyncio.to_thread(
+                 _POLICY.evaluate, str(ctx["interception_point"]), ctx
+             )
 
      async def guarded_tool_sync_host(
          builder: AgentContextBuilder, call_id: str, name: str, args: dict, session: dict
      ):
          emitter = InterceptionEmitter(timeout=30.0)
          emitter.set_max_records(256)
-         emitter.register(AcsInterceptor(_POLICY), name="acs", at=_POLICY.intervention_points)
+         emitter.register(_AsyncPolicyHook(), name="acs", at=_POLICY.intervention_points)
          ctx = builder.pre_tool_call(call_id=call_id, name=name, args=args)
          ctx["verified"] = session["verified"]      # trusted host field -> input.snapshot.verified
          outcome = await emitter.emit(ctx)          # raises InterceptionBlocked on deny (no post emitted)
          effective_args = outcome.target
          try:
-             value = TOOLS[name](**effective_args)
+             value = await asyncio.to_thread(TOOLS[name], **effective_args)
          except Exception as exc:
              err_post = builder.post_tool_call(
                  call_id=call_id, name=name, args=effective_args, value=str(exc), is_error=True

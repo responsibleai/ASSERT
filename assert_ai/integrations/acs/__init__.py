@@ -133,14 +133,15 @@ _LAZY_EXPORTS = {
     "manifest_intervention_points": "guard",
 }
 
+from assert_ai.integrations.acs.language_model import ACS_GENERATOR_PINNED_SPEC
+
 # Human-readable install hints per submodule, surfaced when the optional
 # dependency that backs a lazy symbol is missing.
 _MISSING_DEPENDENCY_HINT = {
     "generate": (
         "The ACS policy generator requires the 'agent-control-spec-generator' package. "
         'From an ASSERT checkout run: pip install "assert-ai[acs]" -r requirements-acs-generator.txt '
-        "(or install the pinned git+https://github.com/responsibleai/agent-control-spec"
-        "@b11ae38b1bd53d299789c1724f4f94f80a0c6540#subdirectory=generator spec)."
+        f"(or install '{ACS_GENERATOR_PINNED_SPEC}')."
     ),
     "validate": (
         "ACS policy validation requires the 'agent-control-spec' SDK. "

@@ -27,6 +27,7 @@ Requires the optional ACS extra (``pip install "assert-ai[acs]"``).
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import copy
 import inspect
 import math
@@ -72,8 +73,11 @@ _FRAMEWORK = "assert-ai"
 # Records are not consumed by the guard; keep the emitter's buffer bounded so a
 # long guarded run cannot grow memory without limit.
 _MAX_RECORDS = 256
-_DEFAULT_MAX_CONCURRENCY = 8
+# Exceeds ASSERT's default inference concurrency (10) so routine parallel runs
+# do not hit false capacity denials.
+_DEFAULT_MAX_CONCURRENCY = 16
 _DEFAULT_APPROVAL_TIMEOUT = 30.0
+_CAPACITY_EXCEEDED_REASON = "runtime_error:acs_guard_capacity_exceeded"
 # agent-hooks 0.1 context members (envelope, every point's L1 members, and L2).
 # Host snapshot fields share the context's top level, so none may reuse these.
 _RESERVED_CONTEXT_KEYS = frozenset(
@@ -127,13 +131,18 @@ class _UnconfiguredAnnotator:
         )
 
 
+class ApprovalCapacityExceededError(RuntimeError):
+    """Raised when the bounded approval-resolver pool is saturated."""
+
+
 class _PolicyInterceptor:
     """agent-hooks interceptor that evaluates one activated ACS policy version.
 
     Evaluations run on a dedicated bounded worker pool with non-blocking
     admission so slow or timed-out native calls cannot starve Python's shared
-    default executor. Capacity is released only when ``policy.evaluate``
-    actually returns, not when ``asyncio.wait_for`` cancels the caller.
+    default executor. Capacity is tied to the underlying ``Future`` completion
+    so it is released on normal return, exception, or pre-start cancellation,
+    while remaining held if the native call is already executing.
     """
 
     __slots__ = ("_executor", "_policy", "_slots", "_timeout")
@@ -154,28 +163,24 @@ class _PolicyInterceptor:
     async def intercept(self, context: Mapping[str, Any], /) -> Verdict:
         if not self._slots.acquire(blocking=False):
             return Verdict.deny(
-                reason="acs_guard_capacity_exceeded",
+                reason=_CAPACITY_EXCEEDED_REASON,
                 message="ACS policy evaluation concurrency limit reached.",
             )
 
         point = str(context["interception_point"])
-
-        def _evaluate_and_release() -> Verdict:
-            try:
-                return self._policy.evaluate(point, context)
-            finally:
-                self._slots.release()
-
+        ctx = contextvars.copy_context()
         loop = asyncio.get_running_loop()
         try:
-            future = loop.run_in_executor(self._executor, _evaluate_and_release)
+            cf_future = self._executor.submit(ctx.run, self._policy.evaluate, point, context)
         except Exception:
             self._slots.release()
             raise
+        cf_future.add_done_callback(lambda _f: self._slots.release())
 
+        wrapped = asyncio.wrap_future(cf_future, loop=loop)
         if self._timeout is None:
-            return await future
-        return await asyncio.wait_for(future, timeout=self._timeout)
+            return await wrapped
+        return await asyncio.wait_for(wrapped, timeout=self._timeout)
 
 
 class _BoundedApprovalResolver:
@@ -197,38 +202,85 @@ class _BoundedApprovalResolver:
         self._timeout = timeout
 
     async def resolve(self, request: ApprovalRequest, /) -> ApprovalResolution:
-        resolve_fn = self._inner.resolve
-        if inspect.iscoroutinefunction(resolve_fn):
-            coro = resolve_fn(request)
-            if self._timeout is None:
-                return await coro
-            return await asyncio.wait_for(coro, timeout=self._timeout)
-
         if not self._slots.acquire(blocking=False):
-            raise RuntimeError("ACS approval resolver concurrency limit reached.")
+            raise ApprovalCapacityExceededError(
+                "ACS approval resolver concurrency limit reached."
+            )
 
-        def _resolve_and_release() -> ApprovalResolution:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._timeout if self._timeout is not None else None
+        resolve_fn = self._inner.resolve
+
+        if inspect.iscoroutinefunction(resolve_fn):
             try:
-                return resolve_fn(request)
+                async with asyncio.timeout_at(deadline):
+                    result = await resolve_fn(request)
+                if deadline is not None and loop.time() > deadline:
+                    raise TimeoutError("ACS approval resolver exceeded approval_timeout")
+                return result
             finally:
                 self._slots.release()
 
-        loop = asyncio.get_running_loop()
+        ctx = contextvars.copy_context()
         try:
-            future = loop.run_in_executor(self._executor, _resolve_and_release)
+            cf_future = self._executor.submit(ctx.run, resolve_fn, request)
         except Exception:
             self._slots.release()
             raise
 
-        if self._timeout is None:
-            result = await future
-        else:
-            result = await asyncio.wait_for(future, timeout=self._timeout)
+        released = threading.Event()
+
+        def _release_once() -> None:
+            if not released.is_set():
+                released.set()
+                self._slots.release()
+
+        cf_future.add_done_callback(lambda _f: _release_once())
+        wrapped = asyncio.wrap_future(cf_future, loop=loop)
+
+        try:
+            async with asyncio.timeout_at(deadline):
+                result = await wrapped
+        except BaseException:
+            # Close any coroutine returned after timeout once the worker finishes.
+            cf_future.add_done_callback(_close_returned_coroutine)
+            raise
+
         if inspect.isawaitable(result):
-            if self._timeout is None:
-                return await result
-            return await asyncio.wait_for(result, timeout=self._timeout)
+            if deadline is not None and loop.time() >= deadline:
+                _close_coroutine(result)
+                raise TimeoutError("ACS approval resolver exceeded approval_timeout")
+            if not self._slots.acquire(blocking=False):
+                _close_coroutine(result)
+                raise ApprovalCapacityExceededError(
+                    "ACS approval resolver concurrency limit reached."
+                )
+            try:
+                async with asyncio.timeout_at(deadline):
+                    awaited = await result
+                if deadline is not None and loop.time() > deadline:
+                    raise TimeoutError("ACS approval resolver exceeded approval_timeout")
+                return awaited
+            except BaseException:
+                _close_coroutine(result)
+                raise
+            finally:
+                self._slots.release()
+
+        if deadline is not None and loop.time() > deadline:
+            raise TimeoutError("ACS approval resolver exceeded approval_timeout")
         return result
+
+
+def _close_coroutine(obj: Any) -> None:
+    if inspect.iscoroutine(obj) and getattr(obj, "cr_frame", None) is not None:
+        obj.close()
+
+
+def _close_returned_coroutine(future: Any) -> None:
+    if future.cancelled() or future.exception() is not None:
+        return
+    _close_coroutine(future.result())
 
 
 def activate_policy(
@@ -313,9 +365,11 @@ def guard_target(
     the bound); an overrun fails closed with ``host_error:interceptor_timeout``.
     ``approval_timeout`` independently bounds ``approval_resolver`` calls
     (default ``30.0`` seconds, ``None`` disables). Evaluations run on a
-    dedicated pool capped at ``max_concurrency`` slots that retain capacity
-    until the underlying native call exits; saturation fails closed with
-    ``acs_guard_capacity_exceeded``.
+    dedicated pool capped at ``max_concurrency`` slots (default ``16``; set at
+    least ``pipeline.inference.concurrency``) that retain capacity until the
+    underlying native call exits; saturation fails closed with
+    ``runtime_error:acs_guard_capacity_exceeded``. Call ``guarded.close()`` or
+    ``await guarded.aclose()`` to shut down owned worker pools deterministically.
 
     ``annotator_dispatcher`` handles annotators declared in the manifest; when
     omitted, annotator calls fail closed locally without making network calls.
@@ -324,6 +378,10 @@ def guard_target(
 
     ``mode`` is ``"enforce"`` (block on deny) or ``"evaluate_only"`` (observe
     without blocking or transforming).
+
+    Raises ``ValueError`` if the activated manifest governs neither ``input``
+    nor ``output`` (for example, a tool-only manifest that requires a
+    tool-aware agent-hooks host).
     """
     enforcement_mode = EnforcementMode(mode)
     _validate_agent_id(agent_id)
@@ -338,6 +396,13 @@ def guard_target(
         perf_telemetry=perf_telemetry,
     )
     governed = tuple(point for point in _GUARDED_POINTS if policy.governs(point))
+    if not governed:
+        declared = ", ".join(policy.intervention_points) or "(none)"
+        raise ValueError(
+            f"ACS manifest governs {declared}, none of which are enforced by "
+            "guard_target() (which only guards 'input' and 'output'). Use a "
+            "tool-aware agent-hooks host for tool intervention points."
+        )
 
     executors: list[ThreadPoolExecutor] = []
     wrapped_resolver: ApprovalResolver | None = None
@@ -406,31 +471,57 @@ def guard_target(
             session_id=uuid.uuid4().hex,
         )
 
-        # Detach mutable inputs before emission so concurrent caller mutations
-        # cannot slip unchecked data past the policy check.
-        effective_input = copy.deepcopy(input_value)
+        # Detach mutable inputs before emission when ``input`` is governed so
+        # concurrent caller mutations cannot slip unchecked data past ACS.
         if "input" in governed:
-            context = _with_ambient(builder.input(content=effective_input), copy.deepcopy(ambient))
+            detached_input = copy.deepcopy(input_value)
+            context = _with_ambient(builder.input(content=detached_input), copy.deepcopy(ambient))
             outcome = await emitter.emit(context)
             effective_input = copy.deepcopy(_content(outcome.target))
+            target_arg = copy.deepcopy(effective_input)
+        else:
+            effective_input = input_value
+            target_arg = input_value
 
-        output = await _invoke_target(target, copy.deepcopy(effective_input))
+        output = await _invoke_target(target, target_arg)
 
         if "output" in governed:
             detached_output = copy.deepcopy(output)
             context = _with_ambient(builder.output(content=detached_output), copy.deepcopy(ambient))
-            context["input"] = {
-                "content": copy.deepcopy(effective_input),
-                "role": "user",
-            }
+            input_snapshot = _try_deepcopy_json_input(effective_input)
+            if input_snapshot is not None:
+                context["input"] = {
+                    "content": input_snapshot,
+                    "role": "user",
+                }
             outcome = await emitter.emit(context)
             return copy.deepcopy(_content(outcome.target))
         return output
 
-    if executors:
-        weakref.finalize(guarded, _shutdown_executors, tuple(executors))
+    owned_executors = tuple(executors)
+
+    def _close() -> None:
+        _shutdown_executors(owned_executors)
+
+    async def _aclose() -> None:
+        _shutdown_executors(owned_executors)
+
+    guarded.close = _close  # type: ignore[attr-defined]
+    guarded.aclose = _aclose  # type: ignore[attr-defined]
+    if owned_executors:
+        weakref.finalize(guarded, _shutdown_executors, owned_executors)
 
     return guarded
+
+
+def _try_deepcopy_json_input(value: Any) -> Any | None:
+    """Return a detached copy for paired output checks, or None for opaque objects."""
+    if value is None or isinstance(value, (str, int, float, bool, list, dict)):
+        try:
+            return copy.deepcopy(value)
+        except (TypeError, ValueError, copy.Error):
+            return None
+    return None
 
 
 def _shutdown_executors(executors: tuple[ThreadPoolExecutor, ...]) -> None:
@@ -496,6 +587,7 @@ async def _invoke_target(target: Callable[..., Any], value: Any) -> Any:
 
 
 __all__ = [
+    "ApprovalCapacityExceededError",
     "InterceptionBlocked",
     "activate_policy",
     "guard_target",

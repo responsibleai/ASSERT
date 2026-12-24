@@ -111,14 +111,14 @@ def _load_analysis_module(loader: Callable[[], Any]) -> Any:
 def _handle_missing_acs_dependency(exc: ModuleNotFoundError) -> None:
     missing = getattr(exc, "name", "") or "ACS extra"
     if missing == "agent_control_spec_generator":
+        from assert_ai.integrations.acs.language_model import ACS_GENERATOR_PINNED_SPEC
+
         _error(
             "Could not import ACS dependency 'agent_control_spec_generator'. The generator is "
             "installed from source. From an ASSERT checkout run:\n"
             "  python -m pip install -e \".[acs]\" -r requirements-acs-generator.txt\n"
             "Or install the pinned source spec directly:\n"
-            "  python -m pip install \"agent-control-spec-generator @ "
-            "git+https://github.com/responsibleai/agent-control-spec"
-            "@b11ae38b1bd53d299789c1724f4f94f80a0c6540#subdirectory=generator\""
+            f'  python -m pip install "{ACS_GENERATOR_PINNED_SPEC}"'
         )
     _error(
         f"Could not import ACS dependency '{missing}'. Install the ACS extra first, for example:\n"
@@ -345,13 +345,14 @@ def _print_acs_validation_totals(report: Any) -> None:
         f"(reacted, incl. warn); strongly blocked {report.strong_blocked}/{report.total} "
         f"(deny/escalate); handled_rate {_fmt_percent(report.handled_rate)}"
     )
-    if getattr(report, "annotator_dependent", False) and report.not_blocked > 0:
+    if getattr(report, "annotator_dependent", False):
         click.echo(
             "  Note: this policy conditions on LLM annotators (input.annotations.*), "
-            "which offline validation does not populate — annotator rules cannot fire "
-            "here, so an unblocked/0-handled result for them is EXPECTED, not a policy "
-            "defect. Verify these gates via a guarded remeasure run (assert-ai run with "
-            "the governed config and check the violation-rate drop), not offline validate."
+            "which offline validation stubs with empty annotations ({}) — live "
+            "annotator models do not run here, so offline pass or fail counts for "
+            "annotator rules cannot confirm classifier behavior. Verify these gates "
+            "via a guarded remeasure run (assert-ai run with the governed config and "
+            "check the violation-rate drop), not offline validate."
         )
 
 
@@ -1867,75 +1868,68 @@ def _generate_and_validate_gated_acs(
     fail_on_allow: bool,
     require_block: bool,
 ) -> None:
-    """Generate into a private staging directory, validate, then publish to ``policy_out_dir``.
+    """Lock ``policy_out_dir``, generate in memory, validate in a private stage, then publish.
 
-    Ensures a failing ``--fail-on-allow`` / ``--require-block`` draft never
-    overwrites an existing known-good policy directory.
+    Reuses ``agent_control_spec_generator.output.output_lock`` and
+    ``write_artifacts`` so symlink checks, unrelated-entry refusal, concurrent
+    writer locking, and backup retention match the ungated path while ensuring
+    a failing ``--fail-on-allow`` / ``--require-block`` draft never replaces an
+    existing known-good policy directory.
     """
-    import shutil
     import tempfile
-    import uuid
     from dataclasses import replace
 
-    if policy_out_dir.exists() and not policy_out_dir.is_dir():
-        _error(f"Output path exists and is not a directory: {policy_out_dir}")
-    if policy_out_dir.exists() and any(policy_out_dir.iterdir()) and not force:
-        _error(f"Output directory is not empty: {policy_out_dir}. Pass --force to replace it.")
-
-    policy_out_dir.parent.mkdir(parents=True, exist_ok=True)
-    staging_dir = Path(
-        tempfile.mkdtemp(prefix=f".{policy_out_dir.name}.staging-", dir=policy_out_dir.parent)
-    )
-    published = False
     try:
-        try:
-            staged_artifacts = generate_policy(
+        from agent_control_spec_generator.output import output_lock, write_artifacts
+    except ModuleNotFoundError as exc:
+        _handle_missing_acs_dependency(exc)
+
+    validate_policy = _load_acs_symbol("validate_policy")
+    try:
+        with output_lock(policy_out_dir, force=force) as destination:
+            artifacts = generate_policy(
                 summary,
-                out_dir=staging_dir,
+                out_dir=destination,
                 lm_kind=lm_kind,
                 model=model,
-                force=True,
+                write=False,
             )
-        except ModuleNotFoundError as exc:
-            _handle_missing_acs_dependency(exc)
-        except (ValueError, RuntimeError) as exc:
-            _error(str(exc))
+            artifact_files = {
+                "manifest.yaml": artifacts.manifest_yaml,
+                f"policy/{artifacts.slug}.rego": artifacts.rego,
+                "report.md": artifacts.report,
+            }
+            with tempfile.TemporaryDirectory(
+                prefix=f".{destination.name}.validate-",
+                dir=destination.parent,
+            ) as stage_dir:
+                stage_root = Path(stage_dir)
+                for rel_name, content in artifact_files.items():
+                    target = stage_root / rel_name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(content, encoding="utf-8")
+                report = validate_policy(stage_root / "manifest.yaml", summary)
 
-        validate_policy = _load_acs_symbol("validate_policy")
-        try:
-            report = validate_policy(staged_artifacts.manifest_path, summary)
-        except ModuleNotFoundError as exc:
-            _handle_missing_acs_dependency(exc)
-        except (FileNotFoundError, ValueError, RuntimeError) as exc:
-            _error(str(exc))
+            _print_acs_validation_totals(report)
+            _print_acs_validation_by_point(report)
+            _enforce_acs_validation_gate(
+                report, fail_on_allow=fail_on_allow, require_block=require_block
+            )
 
-        _print_acs_validation_totals(report)
-        _print_acs_validation_by_point(report)
-        _enforce_acs_validation_gate(report, fail_on_allow=fail_on_allow, require_block=require_block)
-
-        backup_dir: Path | None = None
-        if policy_out_dir.exists():
-            backup_dir = policy_out_dir.parent / f".{policy_out_dir.name}.backup-{uuid.uuid4().hex[:8]}"
-            policy_out_dir.rename(backup_dir)
-        try:
-            staging_dir.rename(policy_out_dir)
-            published = True
-        except Exception:
-            if backup_dir is not None and backup_dir.exists() and not policy_out_dir.exists():
-                backup_dir.rename(policy_out_dir)
-            raise
-
-        published_artifacts = replace(
-            staged_artifacts,
-            out_dir=policy_out_dir,
-            manifest_path=policy_out_dir / staged_artifacts.manifest_path.relative_to(staging_dir),
-            rego_path=policy_out_dir / staged_artifacts.rego_path.relative_to(staging_dir),
-            report_path=policy_out_dir / staged_artifacts.report_path.relative_to(staging_dir),
-        )
-        _print_acs_artifacts(published_artifacts)
-    finally:
-        if not published and staging_dir.exists():
-            shutil.rmtree(staging_dir, ignore_errors=True)
+            backup = write_artifacts(destination, artifact_files)
+            if backup is not None:
+                artifacts = replace(
+                    artifacts,
+                    warnings=(
+                        *artifacts.warnings,
+                        f"Previous output retained at {backup}",
+                    ),
+                )
+            _print_acs_artifacts(artifacts)
+    except ModuleNotFoundError as exc:
+        _handle_missing_acs_dependency(exc)
+    except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
+        _error(str(exc))
 
 
 @acs.command("validate", short_help="Validate an ACS manifest against an ASSERT run")

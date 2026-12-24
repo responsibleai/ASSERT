@@ -116,12 +116,13 @@ class ValidationReport:
     annotator_dependent: bool = False
     """True when the effective policy conditions on LLM annotators.
 
-    Rules of the form ``input.annotations.<name>`` cannot fire under offline
-    ``validate`` (which wires no annotator dispatcher, so annotations are never
-    populated). When this is set, an unblocked/low ``handled`` count for those
-    rules is expected offline and must be confirmed via a guarded remeasure run,
-    not treated as a policy defect. It never changes the handled/blocked math or
-    the gate result — it is an advisory signal only.
+    Rules of the form ``input.annotations.<name>`` cannot run live classifiers
+    under offline ``validate`` (which wires ``_NullAnnotator`` returning ``{}``,
+    so annotations are empty). When this is set, an unblocked/low ``handled``
+    count — or a negated annotation rule blocking everything on ``{}`` — must
+    be confirmed via a guarded remeasure run rather than trusted offline. It
+    never changes the handled/blocked math or the gate result — it is an
+    advisory signal only.
     """
 
     @property
@@ -305,16 +306,18 @@ def _context_for(example: FailingExample) -> dict[str, Any]:
 def _policy_references_annotators(manifest_path: Path) -> bool:
     """Best-effort: does the effective policy condition on LLM annotators?
 
-    A rule of the form ``input.annotations.<name>`` cannot fire under offline
-    ``validate``: no annotator dispatcher is wired, so ``input.annotations`` is
-    never populated. Detect such rules by scanning the Rego reachable from the
-    manifest so the caller can explain a resulting 0/N rather than mistaking it
-    for a policy defect.
+    A rule of the form ``input.annotations.<name>`` cannot exercise live models
+    under offline ``validate``: ``_NullAnnotator`` returns ``{}`` with no
+    network I/O. Detect such rules by scanning the Rego reachable from the
+    manifest so the caller can explain a resulting 0/N (or a negated rule
+    blocking on empty annotations) instead of treating offline replay as proof
+    of semantic classifier accuracy.
 
     Heuristic and advisory only: scans ``*.rego`` under the manifest's directory
     (which covers the generator's ``policy/`` output). An ``extends`` chain that
-    points outside that tree is not followed. This signal never changes the
-    handled/blocked math or the validation gate.
+    points outside that tree is not followed (note that ``ActivatedPolicy``
+    itself supports URL ``extends`` if a manifest declares them). This signal
+    never changes the handled/blocked math or the validation gate.
     """
     root = manifest_path.parent
     try:

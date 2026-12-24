@@ -13,7 +13,7 @@ if TYPE_CHECKING:  # pragma: no cover - imported only for annotations
 
 
 _DEFAULT_ASSERT_MODEL = "azure/gpt-5.4"
-_GENERATOR_PINNED_SPEC = (
+ACS_GENERATOR_PINNED_SPEC = (
     "agent-control-spec-generator @ "
     "git+https://github.com/responsibleai/agent-control-spec"
     "@b11ae38b1bd53d299789c1724f4f94f80a0c6540#subdirectory=generator"
@@ -24,7 +24,7 @@ ACS_GENERATOR_INSTALL_HINT = (
     "ACS policy generation requires the 'agent-control-spec-generator' package, "
     "which is installed from source. From an ASSERT checkout run: "
     "pip install -r requirements-acs-generator.txt "
-    f"(or: pip install '{_GENERATOR_PINNED_SPEC}')"
+    f"(or: pip install '{ACS_GENERATOR_PINNED_SPEC}')"
 )
 _VALID_KINDS = ("assert", "openai-compatible", "fake")
 

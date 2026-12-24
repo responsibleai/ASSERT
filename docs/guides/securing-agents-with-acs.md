@@ -148,14 +148,20 @@ except InterceptionBlocked as blocked:
 
 A policy `escalate` blocks unless you pass an `approval_resolver` (an agent-hooks `ApprovalResolver`) that grants it. Host fields that a policy reads as `input.snapshot.<field>` go in `snapshot={...}` or the per-call `agent_control_snapshot={...}` keyword; a field that reuses any agent-hooks context member name (such as `target`, `session`, `output`, or `tenant`) is rejected with `ValueError` before the target runs. On `output` checks, the effective (post-transform) input is attached at `input.snapshot.input.content`.
 
-Each policy evaluation runs on a dedicated bounded worker pool (`max_concurrency=8` by default) and is bounded by `timeout=` seconds (default `5.0`, `None` disables); an overrun denies with `host_error:interceptor_timeout`, and pool saturation fails closed with `acs_guard_capacity_exceeded`. Approval resolvers run off the event loop and are bounded independently by `approval_timeout=` seconds (default `30.0`, `None` disables). Pass `annotator_dispatcher=` when a manifest declares `annotators` (unconfigured annotators fail closed locally with no network calls), and pass `record_sink=` to inspect emitted records in `evaluate_only` mode or with `perf_telemetry`.
+Each policy evaluation runs on a dedicated bounded worker pool (`max_concurrency=16` by default; set at least `pipeline.inference.concurrency`) and is bounded by `timeout=` seconds (default `5.0`, `None` disables); an overrun denies with `host_error:interceptor_timeout`, and pool saturation fails closed with `runtime_error:acs_guard_capacity_exceeded`. Approval resolvers run off the event loop and are bounded independently by `approval_timeout=` seconds (default `30.0`, `None` disables). Pass `annotator_dispatcher=` when a manifest declares `annotators` (unconfigured annotators fail closed locally with no network calls), and pass `record_sink=` to inspect emitted records in `evaluate_only` mode or with `perf_telemetry`. `guard_target` enforces `input` and `output` only and raises `ValueError` for tool-only manifests (use a tool-aware agent-hooks host for `pre_tool_call`/`post_tool_call`). Call `guarded.close()` or `await guarded.aclose()` to shut down owned worker pools deterministically.
 
 For direct policy evaluation without wrapping a callable, `activate_policy(manifest_path)` returns the ACS `ActivatedPolicy`.
 
-Use shadow mode when you want ACS verdicts without blocking or transforming the target:
+Use shadow mode with `record_sink` when you want to observe ACS verdicts without blocking or transforming the target:
 
 ```python
-guarded = guard_target(my_agent_callable, artifacts.manifest_path, mode="evaluate_only")
+records = []
+guarded = guard_target(
+    my_agent_callable,
+    artifacts.manifest_path,
+    mode="evaluate_only",
+    record_sink=records.append,
+)
 ```
 
 By default, `generate_policy` builds a language model from `lm_kind` and `model`. `lm_kind="assert"` uses ASSERT's LiteLLM provider configuration; set provider environment variables such as `AZURE_API_KEY` and `AZURE_API_BASE`. For offline or repeatable tests, pass a scripted policy plan (backed by the generator's `StubLanguageModel`):

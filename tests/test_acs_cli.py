@@ -334,8 +334,69 @@ def test_acs_generate_gated_force_preserves_existing_output_on_validation_failur
     assert existing_manifest.read_text(encoding="utf-8") == "known-good-manifest\n"
 
 
-def test_acs_generator_pin_matches_between_requirements_and_pyproject() -> None:
+def test_acs_generate_gated_force_publishes_with_real_backup_and_refuses_unrelated_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("agent_control_spec_generator")
+    _patch_fake_language_model(monkeypatch)
+    run_dir = _write_synthetic_run(tmp_path)
+    out_dir = tmp_path / "acs-out"
+    runner = CliRunner()
+
+    # Initial publish succeeds.
+    first = runner.invoke(
+        cli,
+        ["acs", "generate", "--run-dir", str(run_dir), "--out", str(out_dir), "--require-block"],
+    )
+    assert first.exit_code == 0, first.output
+    assert (out_dir / "manifest.yaml").is_file()
+
+    # Gated --force replaces cleanly, reports the real backup path, and leaves no stray staging dir.
+    second = runner.invoke(
+        cli,
+        [
+            "acs",
+            "generate",
+            "--run-dir",
+            str(run_dir),
+            "--out",
+            str(out_dir),
+            "--force",
+            "--require-block",
+        ],
+    )
+    assert second.exit_code == 0, second.output
+    backups = list(tmp_path.glob(f".{out_dir.name}.backup-*"))
+    assert len(backups) == 1
+    assert str(backups[0]) in second.output
+    assert not list(tmp_path.glob(f".{out_dir.name}.validate-*"))
+
+    # Unrelated files in --out must still be refused even with --force --require-block.
+    unrelated = out_dir / "notes.txt"
+    unrelated.write_text("keep me", encoding="utf-8")
+    refused = runner.invoke(
+        cli,
+        [
+            "acs",
+            "generate",
+            "--run-dir",
+            str(run_dir),
+            "--out",
+            str(out_dir),
+            "--force",
+            "--require-block",
+        ],
+    )
+    assert refused.exit_code == 1
+    assert "unrelated" in refused.output.lower()
+    assert unrelated.read_text(encoding="utf-8") == "keep me"
+
+
+def test_acs_generator_pin_matches_between_requirements_pyproject_and_code() -> None:
     import re
+
+    from assert_ai.integrations.acs.language_model import ACS_GENERATOR_PINNED_SPEC
 
     repo_root = Path(__file__).resolve().parents[1]
     req = (repo_root / "requirements-acs-generator.txt").read_text(encoding="utf-8")
@@ -343,6 +404,8 @@ def test_acs_generator_pin_matches_between_requirements_and_pyproject() -> None:
     pattern = r"agent-control-spec@([0-9a-f]{40})#subdirectory=generator"
     req_match = re.search(pattern, req)
     pyproject_match = re.search(pattern, pyproject)
+    code_match = re.search(pattern, ACS_GENERATOR_PINNED_SPEC)
     assert req_match is not None
     assert pyproject_match is not None
-    assert req_match.group(1) == pyproject_match.group(1)
+    assert code_match is not None
+    assert req_match.group(1) == pyproject_match.group(1) == code_match.group(1)

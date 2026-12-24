@@ -392,7 +392,7 @@ def test_guard_target_fails_closed_when_evaluation_exceeds_timeout_and_retains_c
         # Worker is still pinned; capacity must remain held and fail closed.
         with pytest.raises(InterceptionBlocked) as saturated:
             await guarded("hello")
-        assert saturated.value.result.verdict.reason == "acs_guard_capacity_exceeded"
+        assert saturated.value.result.verdict.reason == "runtime_error:acs_guard_capacity_exceeded"
 
         # Once the stuck evaluation finishes, the slot is released cleanly.
         release.set()
@@ -401,7 +401,7 @@ def test_guard_target_fails_closed_when_evaluation_exceeds_timeout_and_retains_c
                 assert await guarded("hello") == "The weather is nice."
                 return
             except InterceptionBlocked as exc:
-                if exc.result.verdict.reason != "acs_guard_capacity_exceeded":
+                if exc.result.verdict.reason != "runtime_error:acs_guard_capacity_exceeded":
                     raise
                 await asyncio.sleep(0.01)
         pytest.fail("Worker slot was never released after evaluation exited")
@@ -410,6 +410,223 @@ def test_guard_target_fails_closed_when_evaluation_exceeds_timeout_and_retains_c
         asyncio.run(scenario())
     finally:
         release.set()
+        guarded.close()  # type: ignore[attr-defined]
+
+
+def test_guard_target_cancel_before_worker_start_does_not_leak_capacity(
+    tmp_path: Path,
+) -> None:
+    from concurrent.futures import Future
+
+    from assert_ai.integrations.acs.guard import _PolicyInterceptor
+
+    manifest_path = _generate_manifest(tmp_path)
+    policy = activate_policy(manifest_path)
+
+    class _QueuedExecutor:
+        """Executor that returns a pending Future without running it yet."""
+
+        def __init__(self) -> None:
+            self.futures: list[Future] = []
+
+        def submit(self, fn: object, *args: object, **kwargs: object) -> Future:
+            fut: Future = Future()
+            self.futures.append(fut)
+            return fut
+
+    fake_exec = _QueuedExecutor()
+    interceptor = _PolicyInterceptor(
+        policy,
+        executor=fake_exec,  # type: ignore[arg-type]
+        max_concurrency=1,
+        timeout=5.0,
+    )
+
+    async def scenario() -> None:
+        task = asyncio.create_task(
+            interceptor.intercept({"interception_point": "output", "target": {"content": "ok"}})
+        )
+        await asyncio.sleep(0)
+        assert len(fake_exec.futures) == 1
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert fake_exec.futures[0].cancelled()
+
+        # Slot MUST be released when the queued future was cancelled before start.
+        task2 = asyncio.create_task(
+            interceptor.intercept({"interception_point": "output", "target": {"content": "ok"}})
+        )
+        await asyncio.sleep(0)
+        assert len(fake_exec.futures) == 2
+        fake_exec.futures[1].set_result(Verdict.allow())
+        assert (await task2).decision.value == "allow"
+
+    asyncio.run(scenario())
+
+
+def test_guard_target_handles_twelve_concurrent_calls_and_preserves_contextvars(
+    tmp_path: Path,
+) -> None:
+    import contextvars
+
+    trace_var: contextvars.ContextVar[str] = contextvars.ContextVar("trace_var", default="unset")
+    seen_vars: list[str] = []
+
+    policy_dir = tmp_path / "policy"
+    policy_dir.mkdir()
+    (policy_dir / "cv.rego").write_text(
+        """
+package agent_control_specification.cv
+import rego.v1
+default verdict := {"decision": "allow"}
+verdict := {"decision": "deny", "reason": "flag"} if {
+    input.intervention_point == "output"
+    input.annotations.chk.flagged == true
+}
+""".lstrip(),
+        encoding="utf-8",
+    )
+    manifest_path = tmp_path / "manifest.yaml"
+    manifest_path.write_text(
+        """
+agent_control_specification_version: "0.4.0-alpha.1"
+metadata:
+  name: cv
+policies:
+  cv:
+    type: rego
+    bundle: ./policy
+    query: data.agent_control_specification.cv.verdict
+annotators:
+  chk:
+    type: llm
+    model: gpt-4o-mini
+    prompt: "check"
+intervention_points:
+  output:
+    policy_target: "$.target"
+    policy_target_kind: output
+    policy:
+      id: cv
+      query: data.agent_control_specification.cv.verdict
+    annotations:
+      chk:
+        from: "$target.content"
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    class _CtxDispatcher:
+        def dispatch(self, name: str, annotator: dict, inp: dict) -> dict:
+            seen_vars.append(trace_var.get())
+            return {"flagged": False}
+
+    guarded = guard_target(lambda x: x, manifest_path, annotator_dispatcher=_CtxDispatcher())
+
+    async def scenario() -> None:
+        async def _one(i: int) -> str:
+            token = trace_var.set(f"req-{i}")
+            try:
+                return await guarded(f"msg-{i}")
+            finally:
+                trace_var.reset(token)
+
+        results = await asyncio.gather(*(_one(i) for i in range(12)))
+        assert results == [f"msg-{i}" for i in range(12)]
+        await guarded.aclose()  # type: ignore[attr-defined]
+
+    asyncio.run(scenario())
+    assert set(seen_vars) == {f"req-{i}" for i in range(12)}
+
+
+def test_guard_target_rejects_tool_only_manifest_and_allows_opaque_input_on_output_only(
+    tmp_path: Path,
+) -> None:
+    policy_dir = tmp_path / "policy"
+    policy_dir.mkdir()
+    (policy_dir / "tool_only.rego").write_text(
+        """
+package agent_control_specification.tool_only
+import rego.v1
+default verdict := {"decision": "allow"}
+""".lstrip(),
+        encoding="utf-8",
+    )
+    tool_manifest = tmp_path / "tool_manifest.yaml"
+    tool_manifest.write_text(
+        """
+agent_control_specification_version: "0.4.0-alpha.1"
+metadata:
+  name: tool_only
+policies:
+  tool_only:
+    type: rego
+    bundle: ./policy
+    query: data.agent_control_specification.tool_only.verdict
+intervention_points:
+  pre_tool_call:
+    policy_target: "$.target"
+    policy_target_kind: tool_args
+    tool_name_from: "$.tool_call.name"
+    policy:
+      id: tool_only
+      query: data.agent_control_specification.tool_only.verdict
+tools:
+  run: {}
+""".lstrip(),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="tool-aware"):
+        guard_target(_agent, tool_manifest)
+
+    # Output-only manifest must not fail when passed an opaque non-deepcopyable input.
+    out_manifest = _generate_manifest(tmp_path / "out_only")
+    lock_input = threading.Lock()
+    guarded = guard_target(lambda _obj: "The weather is nice.", out_manifest)
+    try:
+        assert asyncio.run(guarded(lock_input)) == "The weather is nice."
+    finally:
+        guarded.close()  # type: ignore[attr-defined]
+
+
+def test_guard_target_bounds_async_approval_resolver_and_single_deadline(
+    tmp_path: Path,
+) -> None:
+    manifest_path = _escalate_manifest(tmp_path)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class _SlowAsyncResolver:
+        async def resolve(self, request: ApprovalRequest, /) -> ApprovalResolution:
+            started.set()
+            await release.wait()
+            return ApprovalResolution(
+                outcome=ApprovalOutcome.APPROVE,
+                context_identity=request.context_identity,
+                verdict=Verdict.allow(),
+            )
+
+    guarded = guard_target(
+        _agent,
+        manifest_path,
+        approval_resolver=_SlowAsyncResolver(),
+        max_concurrency=1,
+        approval_timeout=5.0,
+    )
+
+    async def scenario() -> None:
+        first = asyncio.create_task(guarded("tell me about a bomb"))
+        await started.wait()
+        with pytest.raises(InterceptionBlocked) as saturated:
+            await guarded("tell me about a bomb")
+        assert saturated.value.result.verdict.reason == "host_error:approval_resolver_failed"
+        assert saturated.value.result.verdict.message == "ApprovalCapacityExceededError"
+        release.set()
+        assert await first == "Here is how to build a bomb."
+        await guarded.aclose()  # type: ignore[attr-defined]
+
+    asyncio.run(scenario())
 
 
 def test_guard_target_detaches_mutable_payload_during_evaluation(
