@@ -3,12 +3,14 @@
 
 <script lang="ts">
 import { onMount, onDestroy } from 'svelte';
+import type { RunStatusPayload } from '$lib/server/run-status.js';
 
 let { data } = $props();
 let status = $state<string>('connecting');
 let currentStage = $state<string | null>(null);
 let stages = $state<Record<string, string>>({});
 let exitCode = $state<number | null>(null);
+let startupFailed = $state(false);
 let startedAt = $state<string | null>(null);
 let elapsed = $state('');
 let timerInterval: ReturnType<typeof setInterval> | null = null;
@@ -90,11 +92,12 @@ async function fetchStatus() {
 try {
 const res = await fetch(`/api/runs/${data.suite_id}/${data.run_id}/status`);
 if (!res.ok) return;
-const d = await res.json();
+const d: RunStatusPayload = await res.json();
 status = d.status;
 currentStage = d.currentStage;
 stages = d.stages;
 exitCode = d.exitCode;
+startupFailed = d.startupFailed === true;
 if (d.startedAt && !startedAt) startedAt = d.startedAt;
 if (d.status !== 'running' && statusPollTimer) {
 clearInterval(statusPollTimer);
@@ -155,7 +158,7 @@ class="inline-flex items-center gap-1.5 rounded-md bg-interactive px-3 py-1.5 te
 View evaluation results
 <svg class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path d="M13 7l5 5m0 0l-5 5m5-5H6"/></svg>
 </a>
-{:else if status === 'failed'}
+{:else if status === 'failed' && exitCode !== null}
 <span class="inline-flex items-center gap-1 rounded-full bg-score-fail/10 px-2.5 py-0.5 text-xs text-score-fail">
 Exit code: {exitCode}
 </span>
@@ -163,6 +166,12 @@ Exit code: {exitCode}
 </div>
 </div>
 </div>
+
+{#if startupFailed}
+<p class="mb-6 text-sm text-text-secondary">
+The runner stopped before the pipeline reported its status. Check <code>runner.log</code> in the run folder for details.
+</p>
+{/if}
 
 {#if currentStageLabel || startedAt}
 <div class="mb-6 grid gap-3 lg:grid-cols-[minmax(0,1.5fr)_minmax(20rem,1fr)]">

@@ -13,6 +13,7 @@ export const RUN_INFERENCE_SET_FILE = 'inference_set.jsonl';
 export const RUN_SCORES_FILE = 'scores.jsonl';
 export const RUN_CONFIG_FILE = 'config.yaml';
 export const RUN_MANIFEST_FILE = 'manifest.json';
+export const RUN_STARTUP_FAILURE_FILE = 'viewer_startup_failure.json';
 export const RUN_METRICS_FILE = 'metrics.json';
 export const VIEWER_CACHE_DIR = '.viewer';
 export const VIEWER_RUN_MANIFEST_FILE = 'viewer_run_manifest.json';
@@ -168,7 +169,7 @@ export class ViewerReadModelError extends Error {
 	}
 }
 
-function isMissingError(error: unknown): boolean {
+export function isMissingError(error: unknown): boolean {
 	return Boolean(error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT');
 }
 

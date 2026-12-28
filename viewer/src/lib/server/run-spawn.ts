@@ -36,6 +36,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import {
+	RUN_MANIFEST_FILE,
+	RUN_STARTUP_FAILURE_FILE,
 	isSafeArtifactId,
 	requireSafeId,
 	runDirPath,
@@ -1044,6 +1046,32 @@ export async function estimateAssertAiRun(
 	}
 }
 
+function writeStartupFailure(runDir: string, exitCode: number | null): void {
+	const failurePath = path.join(runDir, RUN_STARTUP_FAILURE_FILE);
+	const temporaryPath = `${failurePath}.tmp`;
+	let ownsTemporaryFile = false;
+	try {
+		if (fs.statSync(path.join(runDir, RUN_MANIFEST_FILE), { throwIfNoEntry: false })) return;
+		const fd = fs.openSync(temporaryPath, 'wx');
+		ownsTemporaryFile = true;
+		try {
+			fs.writeFileSync(fd, JSON.stringify({ exitCode }), 'utf-8');
+		} finally {
+			fs.closeSync(fd);
+		}
+		fs.renameSync(temporaryPath, failurePath);
+	} catch (error) {
+		console.error(`[viewer] Failed to record runner startup failure at ${failurePath}`, error);
+		if (ownsTemporaryFile) {
+			try {
+				fs.rmSync(temporaryPath, { force: true });
+			} catch (cleanupError) {
+				console.error(`[viewer] Failed to remove temporary startup status at ${temporaryPath}`, cleanupError);
+			}
+		}
+	}
+}
+
 /**
  * Spawn assert-ai detached, wait for the OS to confirm the spawn (or fail).
  * Only after we hear back do we resolve — that way a missing `assert-ai`
@@ -1117,6 +1145,7 @@ export function spawnAssertAiRun(written: WrittenRun): Promise<SpawnedRun> {
 					// PID file is best-effort; don't fail the spawn over it.
 				}
 			}
+			child.once('exit', (code) => writeStartupFailure(written.runDir, code));
 			child.unref();
 			resolve({ pid: child.pid ?? -1, command: resolved.command, args: resolved.args });
 		};

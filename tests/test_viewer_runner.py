@@ -15,6 +15,7 @@ from tests.node_runner import node_supports_ts, node_ts_args
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER_SRC = ROOT / "viewer" / "src" / "lib" / "server" / "runner.ts"
+RUN_SPAWN_SRC = ROOT / "viewer" / "src" / "lib" / "server" / "run-spawn.ts"
 RUN_STATUS_SRC = ROOT / "viewer" / "src" / "lib" / "server" / "run-status.ts"
 ARTIFACTS_SRC = ROOT / "viewer" / "src" / "lib" / "server" / "artifacts.ts"
 CONFIG_SRC = ROOT / "viewer" / "src" / "lib" / "server" / "config.ts"
@@ -61,7 +62,78 @@ class ViewerRunnerTest(unittest.TestCase):
             cwd=harness_dir,
             env=env,
             check=False,
+            timeout=15,
         )
+
+    def test_runner_exit_before_manifest_has_a_terminal_status(self) -> None:
+        """Observe the detached runner through the same status loader as the monitor."""
+        with TemporaryDirectory(dir=ROOT / "viewer") as tmp_dir:
+            root = Path(tmp_dir)
+            runner_path = self._copy_runner_harness(root)
+            spawn_path = root / "run-spawn.ts"
+            spawn_path.write_text(
+                RUN_SPAWN_SRC.read_text(encoding="utf-8")
+                .replace("./artifacts.js", "./artifacts.ts")
+                .replace("./config.js", "./config.ts"),
+                encoding="utf-8",
+            )
+            (root / "fixture.mjs").write_text(
+                textwrap.dedent(
+                    """\
+                    import path from 'node:path';
+                    const run = path.basename(path.dirname(process.argv.at(-1)));
+                    if (run === 'signal-exit') process.kill(process.pid, 'SIGTERM');
+                    process.exitCode = run === 'error-exit' ? 17 : 0;
+                    """
+                ),
+                encoding="utf-8",
+            )
+            env = {
+                **os.environ,
+                "ARTIFACTS_ROOT": str(root / "results"),
+                "MEASUREMENTS_ROOT": str(root),
+                "ASSERT_AI_COMMAND": "node fixture.mjs",
+            }
+            script = textwrap.dedent(
+                f"""\
+                import assert from 'node:assert/strict';
+                import fs from 'node:fs';
+                import path from 'node:path';
+                import {{ setTimeout as delay }} from 'node:timers/promises';
+                const {{ loadRunStatusPayload, getActiveRuns }} = await import({json.dumps(runner_path.as_uri())});
+                const {{ spawnAssertAiRun, writeRunConfigFiles }} = await import({json.dumps(spawn_path.as_uri())});
+                const suite = 'suite-a';
+                const cases = [['error-exit', 17], ['zero-exit', 0]];
+                if (process.platform !== 'win32') cases.push(['signal-exit', null]);
+                for (const [run, exitCode] of cases) {{
+                  const written = writeRunConfigFiles({{
+                    suite, run, behaviorName: 'accuracy', configObject: {{}},
+                    warnings: [], extraFiles: []
+                  }});
+                  assert.equal(loadRunStatusPayload(suite, run), null);
+                  assert.ok((await spawnAssertAiRun(written)).pid > 0);
+                  let state = loadRunStatusPayload(suite, run);
+                  const deadline = Date.now() + 2000;
+                  while (!state && Date.now() < deadline) {{
+                    await delay(10);
+                    state = loadRunStatusPayload(suite, run);
+                  }}
+                  assert.equal(state?.status, 'failed', run);
+                  assert.equal(state.startupFailed, true);
+                  assert.equal(state.exitCode, exitCode);
+                  const manifestPath = path.join(written.runDir, 'manifest.json');
+                  assert.ok(!fs.existsSync(manifestPath));
+                  assert.deepEqual(getActiveRuns(), []);
+                  fs.writeFileSync(manifestPath, JSON.stringify({{ status: 'completed' }}));
+                  const completed = loadRunStatusPayload(suite, run);
+                  assert.equal(completed?.status, 'completed');
+                  assert.equal(completed.startupFailed, undefined);
+                }}
+                assert.equal(loadRunStatusPayload(suite, 'unknown-run'), null);
+                """
+            )
+            result = self._run_node(harness_dir=root, script=script, env=env)
+            self.assertEqual(result.returncode, 0, msg=f"{result.stdout}\n{result.stderr}")
 
     def test_load_persisted_run_state_reads_minimal_manifest(self) -> None:
         with TemporaryDirectory(dir=ROOT / "viewer") as tmp_dir:
