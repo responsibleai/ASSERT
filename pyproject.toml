@@ -69,12 +69,14 @@ azure-auth = [
   "azure-identity>=1.19.0",
 ]
 acs = [
-  # Bridge ASSERT findings to Agent Governance Toolkit's ACS policy runtime.
-  # `acs-generator` (pure Python) synthesizes the manifest + Rego from a
-  # guardrail prompt; `agent-control-specification` is the native SDK used to
-  # round-trip validate the generated policy and to wrap a guarded target.
-  "acs-generator>=0.3.1b0,<0.4",
-  "agent-control-specification>=0.3.1b0",
+  # Bridge ASSERT findings to the Agent Control Specification (ACS) 0.4 policy
+  # runtime. `agent-control-spec` is the native SDK used to round-trip validate a
+  # generated policy and to guard a target; it evaluates agent-hooks contexts, so
+  # `agent-hooks-sdk` supplies the emitter, context builder, and verdict types.
+  # The policy generator (`agent-control-spec-generator`) is not published to
+  # PyPI; install it from requirements-acs-generator.txt.
+  "agent-control-spec>=0.4.0b2,<0.5",
+  "agent-hooks-sdk>=0.1.0b3,<0.2",
 ]
 all = [
   "assert-ai[phoenix,analysis,embeddings,azure-auth,acs]",
@@ -113,6 +115,8 @@ dev = [
   "pytest>=9.0.3",
   "pytest-timeout>=2.2.0",
   "assert-ai[analysis,acs]",
+  # Keep in sync with requirements-acs-generator.txt.
+  "agent-control-spec-generator @ git+https://github.com/responsibleai/agent-control-spec@b11ae38b1bd53d299789c1724f4f94f80a0c6540#subdirectory=generator",
 ]
 
 [tool.setuptools.packages.find]

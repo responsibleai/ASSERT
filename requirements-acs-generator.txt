@@ -1,0 +1,9 @@
+# ACS policy generator for `assert-ai acs generate`.
+#
+# agent-control-spec-generator is not published to PyPI, so it cannot be part of
+# the `assert-ai[acs]` extra. It is pinned to the agent-control-spec commit that
+# matches the ACS 0.4.0b2 SDK and agent-hooks-sdk 0.1.0b3. Keep this pin in sync
+# with the `dev` dependency group in pyproject.toml.
+#
+#   python -m pip install -e ".[acs]" -r requirements-acs-generator.txt
+agent-control-spec-generator @ git+https://github.com/responsibleai/agent-control-spec@b11ae38b1bd53d299789c1724f4f94f80a0c6540#subdirectory=generator

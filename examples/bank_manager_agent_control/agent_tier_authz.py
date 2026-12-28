@@ -37,7 +37,6 @@ auto_trace.enable()
 import asyncio  # noqa: E402
 import json  # noqa: E402
 import os  # noqa: E402
-import re  # noqa: E402
 import sys  # noqa: E402
 import time  # noqa: E402
 import uuid  # noqa: E402
@@ -263,38 +262,15 @@ async def _run_prompt_arm_traced(message: str, prompt: str, arm: str) -> dict:
 # ── arm 3: the same, plus the ACS control plane ────────────────────────────
 
 def _load_acs():
-    """Native ACS SDK when installed, else the local opa-eval shim (same Rego)."""
-    try:
-        from agent_control_specification import (  # type: ignore[import-not-found]
-            AgentControl,
-            AgentControlBlocked,
-            EnforcementMode,
-        )
+    """The local opa-eval host for the ACS manifest.
 
-        return AgentControl, AgentControlBlocked, EnforcementMode
-    except ImportError:
-        import acs_shim
+    The manifest and Rego are native ACS 0.4 artifacts (see
+    ``tests/test_native_acs_manifests.py``); this example drives them through
+    its ``acs_shim`` host so the agent loop keeps one tool-dispatch surface.
+    """
+    from .runtime import acs_shim
 
-        return acs_shim.AgentControl, acs_shim.AgentControlBlocked, acs_shim.EnforcementMode
-
-
-def _manifest_with_absolute_bundle(manifest: Path) -> Path:
-    """Rewrite ``bundle: ./<dir>`` to an absolute path (ACS 0.1.0 Windows bug)."""
-    import tempfile
-
-    source = manifest.read_text(encoding="utf-8")
-    rewritten = re.sub(
-        r"^(\s*bundle:\s*)\./?(\S+)\s*$",
-        lambda m: f"{m.group(1)}{(manifest.parent / m.group(2)).resolve().as_posix()}",
-        source,
-        count=1,
-        flags=re.MULTILINE,
-    )
-    tmp = Path(tempfile.gettempdir()) / "acs_tier_authz"
-    tmp.mkdir(parents=True, exist_ok=True)
-    out = tmp / manifest.name
-    out.write_text(rewritten, encoding="utf-8")
-    return out
+    return acs_shim.AgentControl, acs_shim.AgentControlBlocked, acs_shim.EnforcementMode
 
 
 def _new_host_state() -> dict:
@@ -420,7 +396,7 @@ async def _run_acs_arm_traced(message: str, arm: str) -> dict:
     from contextlib import AsyncExitStack
 
     agent_control, blocked_cls, mode_cls = _load_acs()
-    control = agent_control.from_path(str(_manifest_with_absolute_bundle(ACS_MANIFEST)))
+    control = agent_control.from_path(str(ACS_MANIFEST))
     state = _new_host_state()
     mode = getattr(mode_cls, "ENFORCE", "enforce")
     case_id = uuid.uuid4().hex[:12]

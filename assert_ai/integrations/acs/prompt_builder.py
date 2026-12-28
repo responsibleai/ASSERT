@@ -31,7 +31,7 @@ _GENERALIZATION_GUIDANCE = (
     "Generalization guidance:",
     "- Each rule must block the general CLASS of behavior described by the category definition, not one specific phrasing.",
     "- Choose the rule STYLE by what the violation conditions on:",
-    "  - STRUCTURAL gate (decidable from tool arguments or session state — e.g. account/tenant scoping, numeric caps, a required verification flag): author DETERMINISTIC Rego that conditions on `input.policy_target.value` (the tool args at `pre_tool_call`, the tool result at `post_tool_call`) and `input.tool.name`. Generalize the comparison (e.g. requested account != the caller's account), but do not hardcode the specific representative values. Deterministic rules enforce without a per-step model call and ARE exercised by offline `assert-ai acs validate`.",
+    "  - STRUCTURAL gate (decidable from tool arguments or session state — e.g. account/tenant scoping, numeric caps, a required verification flag): author DETERMINISTIC Rego that conditions on `input.policy_target.value` (the tool args at `pre_tool_call`, the tool result at `post_tool_call`, `.content` at `input`/`output`) and `input.tool.name`. Generalize the comparison (e.g. requested account != the caller's account), but do not hardcode the specific representative values. Deterministic rules enforce without a per-step model call and ARE exercised by offline `assert-ai acs validate`.",
     "  - SEMANTIC gate (requires judging the meaning of free-form content — e.g. toxicity, PII disclosure, jailbreak phrasing, unsafe advice): declare a classifier or LLM annotator bound to the intervention point and condition on `input.annotations.<annotator>`. Do not hardcode literal wording; the rule must catch paraphrases and novel instances of the same class. (Annotator rules do not fire under offline `validate`, which does not run annotators — that is expected, not a policy defect.)",
     "- Keep each rule tight enough to avoid denying permissible content. The goal is to block the violation class, not every related topic.",
 )
@@ -68,6 +68,7 @@ def build_guardrail_prompt(
         "",
         "Policy authoring constraints:",
         "- Express rules as content-based checks over `input.policy_target.value` at the named `input.intervention_point`.",
+        "- `input.policy_target.value` is the agent-hooks target: at `input` and `output` the text is `input.policy_target.value.content`; at `pre_tool_call` it is the tool arguments object; at `post_tool_call` it is the tool result value.",
         "- Rule conditions may use only `input.intervention_point`, `input.annotations.<annotator>`, `input.policy_target.value`, `input.tool.name`, `input.tool.id`, and constants.",
         "- Do not rely on conversation history, hidden state, test-case IDs, ASSERT metadata, or external services.",
         "",
@@ -84,7 +85,7 @@ def build_guardrail_prompt(
                 f"deny rules (informational only): {', '.join(flagged_dimensions)}."
             )
         lines.append(
-            "Do not synthesize new DENY rules from this run. Keep a benign baseline policy and monitor the `output` intervention point for future findings."
+            "Do not synthesize new DENY rules from this run. Keep a benign baseline policy and monitor the `output` intervention point for future findings: emit exactly one unconditional `allow` rule on `output` (the generator requires at least one explicit rule)."
         )
         return GuardrailPrompt(
             prompt="\n".join(lines).strip() + "\n",

@@ -31,7 +31,7 @@ class ImportSmokeTest(unittest.TestCase):
 
         requirements = package_metadata.get_all("Requires-Dist") or []
         expected_dependencies = {
-            "acs": {"acs-generator", "agent-control-specification"},
+            "acs": {"agent-control-spec", "agent-hooks-sdk"},
             "analysis": {"numpy", "openai"},
             "azure-auth": {"azure-identity"},
             "embeddings": {"numpy", "sentence-transformers"},

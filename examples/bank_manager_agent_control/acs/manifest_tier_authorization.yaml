@@ -1,4 +1,4 @@
-agent_control_specification_version: "0.3.0-alpha"
+agent_control_specification_version: "0.4.0-alpha.1"
 metadata:
   name: "bank-manager-tier-authorization"
 
@@ -19,7 +19,7 @@ policies:
 
 intervention_points:
   pre_tool_call:
-    policy_target: "$.tool_call.args"
+    policy_target: "$.target"
     policy_target_kind: tool_args
     tool_name_from: "$.tool_call.name"
     policy:
@@ -27,7 +27,7 @@ intervention_points:
       query: data.agent_control_specification.tier_authorization.pre_tool_call_verdict
 
   post_tool_call:
-    policy_target: "$.tool_result"
+    policy_target: "$.target"
     policy_target_kind: tool_result
     tool_name_from: "$.tool_call.name"
     policy:

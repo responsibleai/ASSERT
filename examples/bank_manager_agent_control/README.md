@@ -6,7 +6,7 @@ runtime evidence, a scalable control, and a regression gate.
 The target is a LangGraph bank support agent connected to a multi-domain banking
 MCP server and a policy knowledge base. ASSERT generates and runs realistic test
 cases, captures the agent through OpenTelemetry, and judges the complete
-execution. [ACS](https://github.com/responsibleai/AgentControlSpecification)
+execution. [ACS](https://github.com/responsibleai/agent-control-spec)
 enforces the selected control.
 
 **Illustrative evaluation example — not a production authorization control.**

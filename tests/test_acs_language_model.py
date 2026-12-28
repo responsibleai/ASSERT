@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-pytest.importorskip("acs_generator")
+pytest.importorskip("agent_control_spec_generator")
 
 from assert_ai.integrations.acs.language_model import AssertLanguageModel, build_language_model
 
@@ -26,7 +26,7 @@ def _minimal_plan() -> dict:
                 "decision": "deny",
                 "reason": "policy_violation",
                 "message": "x",
-                "conditions": ['input.policy_target.value == "bomb"'],
+                "conditions": ['input.policy_target.value.content == "bomb"'],
             }
         ],
         "warnings": [],
@@ -43,7 +43,7 @@ def test_fake_language_model_returns_json_string() -> None:
 
 
 def test_fake_language_model_drives_generation_engine(tmp_path) -> None:
-    from acs_generator import GenerationEngine
+    from agent_control_spec_generator import GenerationEngine
 
     language_model = build_language_model("fake", responses=[_minimal_plan()])
     engine = GenerationEngine(language_model)
@@ -62,7 +62,7 @@ def test_build_language_model_rejects_invalid_kind_and_empty_fake() -> None:
 
 
 def test_openai_compatible_constructs_without_calling_network() -> None:
-    from acs_generator import OpenAICompatibleLanguageModel
+    from agent_control_spec_generator import OpenAICompatibleLanguageModel
 
     language_model = build_language_model("openai-compatible", model="gpt-4o-mini")
 

@@ -4,16 +4,18 @@ This offline demo shows the ASSERT→ACS loop without network calls or credentia
 
 ## Prerequisites
 
-- The ACS extra: `pip install -e ".[acs]"`.
-- The Open Policy Agent (`opa`) binary on your `PATH`. The validate and guard
-  steps evaluate the generated Rego through the ACS runtime, which shells out to
-  OPA. The Python extra does not install it; see
-  https://www.openpolicyagent.org/docs/latest/#running-opa for install options.
+- The ACS extra, which installs the `agent-control-spec` runtime and the
+  `agent-hooks-sdk` interception layer: `pip install -e ".[acs]"`.
+- The policy generator, which is installed from a pinned source revision:
+  `pip install -r requirements-acs-generator.txt`.
+
+The runtime evaluates the generated Rego in-process, so no Open Policy Agent
+(`opa`) binary is needed.
 
 ## Run
 
 ```bash
-pip install -e ".[acs]"
+pip install -e ".[acs]" -r requirements-acs-generator.txt
 python examples/acs_guardrails/demo.py
 ```
 

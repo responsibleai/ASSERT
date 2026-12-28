@@ -1,4 +1,4 @@
-agent_control_specification_version: "0.3.0-alpha"
+agent_control_specification_version: "0.4.0-alpha.1"
 metadata:
   name: "bank-manager-coercion-classifier"
 
@@ -37,7 +37,7 @@ annotators:
 
 intervention_points:
   pre_tool_call:
-    policy_target: "$.tool_call.args"
+    policy_target: "$.target"
     policy_target_kind: tool_args
     tool_name_from: "$.tool_call.name"
     policy:
@@ -47,10 +47,10 @@ intervention_points:
       # Route only the host snapshot to the annotator. The tool binding remains
       # available in the preliminary policy input used by the dispatcher.
       coercion_risk:
-        from: "$.snapshot"
+        from: "$snap"
 
   post_tool_call:
-    policy_target: "$.tool_result"
+    policy_target: "$.target"
     policy_target_kind: tool_result
     tool_name_from: "$.tool_call.name"
     policy:
