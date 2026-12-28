@@ -71,6 +71,7 @@ if TYPE_CHECKING:  # pragma: no cover - import-time typing only
     )
 
 __all__ = [
+    "INFRA_BLOCK_PREFIXES",
     "AssertLanguageModel",
     "BehaviorFinding",
     "DimensionFinding",
@@ -89,6 +90,7 @@ __all__ = [
     "build_language_model",
     "generate_policy",
     "guard_target",
+    "is_infrastructure_block",
     "load_findings",
     "manifest_intervention_points",
     "render_behavior_description",
@@ -99,6 +101,24 @@ __all__ = [
     "validate_policy_async",
     "write_eval_config",
 ]
+
+# Reserved verdict reason namespaces emitted by agent-hooks / ACS when the
+# runtime or host fails closed (timeout, capacity saturation, unconfigured
+# annotator, missing interceptor, or invalid policy output) rather than a
+# policy rule matching the content.
+INFRA_BLOCK_PREFIXES: tuple[str, ...] = ("runtime_error:", "host_error:")
+
+
+def is_infrastructure_block(reason: str | None) -> bool:
+    """Return True when a verdict reason represents an infrastructure block.
+
+    ACS and agent-hooks fail closed with a ``deny`` whose ``reason`` starts
+    with ``runtime_error:`` or ``host_error:`` on timeouts, capacity
+    saturation, unconfigured annotators, or host/runtime errors. Those blocks
+    protect production callers, but they must not be counted as genuine policy
+    enforcement during offline validation or governed A/B remeasurement.
+    """
+    return isinstance(reason, str) and reason.startswith(INFRA_BLOCK_PREFIXES)
 
 # Map each lazily-loaded public symbol to the submodule that defines it. The
 # submodule import is what triggers the optional third-party dependency, so we

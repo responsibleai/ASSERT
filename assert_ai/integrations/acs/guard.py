@@ -76,6 +76,9 @@ _MAX_RECORDS = 256
 # Exceeds ASSERT's default inference concurrency (10) so routine parallel runs
 # do not hit false capacity denials.
 _DEFAULT_MAX_CONCURRENCY = 16
+# Matches _DEFAULT_APPROVAL_TIMEOUT and accommodates annotator-backed policies
+# (LLM/classifier calls), while deterministic Rego rules finish in milliseconds.
+_DEFAULT_TIMEOUT = 30.0
 _DEFAULT_APPROVAL_TIMEOUT = 30.0
 _CAPACITY_EXCEEDED_REASON = "runtime_error:acs_guard_capacity_exceeded"
 _MISSING_INPUT = object()
@@ -340,7 +343,7 @@ def guard_target(
     annotator_dispatcher: Any | None = None,
     perf_telemetry: str = "off",
     agent_id: str = "assert-target",
-    timeout: float | None = 5.0,
+    timeout: float | None = _DEFAULT_TIMEOUT,
     approval_timeout: float | None = _DEFAULT_APPROVAL_TIMEOUT,
     max_concurrency: int = _DEFAULT_MAX_CONCURRENCY,
     record_sink: Callable[[Any], None] | None = None,
@@ -366,14 +369,18 @@ def guard_target(
     ``tenant``); such a field raises ``ValueError`` before anything is emitted
     or the target runs.
 
-    ``timeout`` bounds each policy evaluation in seconds (``None`` disables
-    the bound); an overrun fails closed with ``host_error:interceptor_timeout``.
+    ``timeout`` bounds each policy evaluation in seconds (default ``30.0`` to
+    accommodate annotator-backed policies; ``None`` disables the bound); an
+    overrun fails closed with ``host_error:interceptor_timeout``.
     ``approval_timeout`` independently bounds ``approval_resolver`` calls
     (default ``30.0`` seconds, ``None`` disables). Evaluations run on a
     dedicated pool capped at ``max_concurrency`` slots (default ``16``; set at
     least ``pipeline.inference.concurrency``) that retain capacity until the
     underlying native call exits; saturation fails closed with
-    ``runtime_error:acs_guard_capacity_exceeded``. Call ``guarded.close()`` or
+    ``runtime_error:acs_guard_capacity_exceeded``. Use
+    :func:`~assert_ai.integrations.acs.is_infrastructure_block` on
+    ``exc.result.verdict.reason`` to distinguish fail-closed infrastructure
+    blocks from genuine policy denials. Call ``guarded.close()`` or
     ``await guarded.aclose()`` to stop accepting new calls and shut down owned
     worker pools (running native evaluations cannot be forcibly interrupted).
 

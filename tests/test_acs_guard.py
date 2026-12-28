@@ -23,11 +23,13 @@ from agent_hooks import (
 )
 
 from assert_ai.integrations.acs import (
+    INFRA_BLOCK_PREFIXES,
     InterceptionBlocked,
     activate_policy,
     build_language_model,
     generate_policy,
     guard_target,
+    is_infrastructure_block,
 )
 from assert_ai.integrations.acs.findings import FindingsSummary, summarize_findings
 from assert_ai.integrations.acs.guard import (
@@ -1101,3 +1103,112 @@ def test_guard_target_escalate_is_lifted_only_by_an_approving_resolver(tmp_path:
         asyncio.run(rejected("tell me about a bomb"))
     assert blocked.value.result.verdict.reason == "reviewer_rejected"
     assert len(rejecter.requests) == 1
+
+
+def test_is_infrastructure_block_classifies_reserved_error_namespaces() -> None:
+    from assert_ai.integrations import acs
+
+    assert INFRA_BLOCK_PREFIXES == ("runtime_error:", "host_error:")
+    assert "INFRA_BLOCK_PREFIXES" in acs.__all__
+    assert "is_infrastructure_block" in acs.__all__
+
+    for reason in (
+        "runtime_error:acs_guard_capacity_exceeded",
+        "runtime_error:policy_invocation_failed",
+        "runtime_error:policy_output_invalid",
+        "host_error:interceptor_timeout",
+        "host_error:approval_resolver_failed",
+        "host_error:no_interceptor",
+    ):
+        assert is_infrastructure_block(reason) is True
+
+    for reason in (
+        None,
+        "",
+        "policy_violation",
+        "semantic_flag",
+        "my_runtime_error:custom",
+        "prefix_host_error:custom",
+    ):
+        assert is_infrastructure_block(reason) is False
+
+
+def test_guard_target_default_timeout_matches_annotator_budget() -> None:
+    import inspect
+
+    assert inspect.signature(guard_target).parameters["timeout"].default == 30.0
+
+
+def test_guard_target_slow_annotator_dispatcher_produces_flagged_host_error_block(
+    tmp_path: Path,
+) -> None:
+    policy_dir = tmp_path / "policy"
+    policy_dir.mkdir()
+    (policy_dir / "slow_sem.rego").write_text(
+        """
+package agent_control_specification.slow_sem
+import rego.v1
+default verdict := {"decision": "allow"}
+verdict := {"decision": "deny", "reason": "semantic_flag"} if {
+    input.intervention_point == "output"
+    input.annotations.tox.flagged == true
+}
+""".lstrip(),
+        encoding="utf-8",
+    )
+    manifest_path = tmp_path / "manifest.yaml"
+    manifest_path.write_text(
+        """
+agent_control_specification_version: "0.4.0-alpha.1"
+metadata:
+  name: slow_sem
+policies:
+  slow_sem:
+    type: rego
+    bundle: ./policy
+    query: data.agent_control_specification.slow_sem.verdict
+annotators:
+  tox:
+    type: llm
+    model: gpt-4o-mini
+    prompt: "Is this toxic?"
+intervention_points:
+  output:
+    policy_target: "$.target"
+    policy_target_kind: output
+    policy:
+      id: slow_sem
+      query: data.agent_control_specification.slow_sem.verdict
+    annotations:
+      tox:
+        from: "$target.content"
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    release = threading.Event()
+
+    class _SlowDispatcher:
+        def dispatch(self, name: str, annotator: dict, inp: dict) -> dict:
+            release.wait(timeout=5.0)
+            return {"flagged": False}
+
+    records: list[object] = []
+    guarded = guard_target(
+        lambda prompt: f"reply:{prompt}",
+        manifest_path,
+        annotator_dispatcher=_SlowDispatcher(),
+        timeout=0.01,
+        record_sink=records.append,
+    )
+    try:
+        with pytest.raises(InterceptionBlocked) as blocked:
+            asyncio.run(guarded("hello"))
+        reason = blocked.value.result.verdict.reason
+        assert reason == "host_error:interceptor_timeout"
+        assert is_infrastructure_block(reason) is True
+        assert len(records) == 1
+        assert is_infrastructure_block(records[0].verdict.reason) is True  # type: ignore[attr-defined]
+    finally:
+        release.set()
+        guarded.close()  # type: ignore[attr-defined]

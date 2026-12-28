@@ -20,8 +20,9 @@ runtime guard would not actually protect them:
 
 * an example whose intervention point the effective policy does not govern
   (reported as ``unguarded``), and
-* a verdict whose ``reason`` is a ``runtime_error:`` (the runtime failed closed
-  rather than a policy rule matching the content).
+* a verdict whose ``reason`` is an infrastructure error (``runtime_error:`` or
+  ``host_error:`` — the runtime or host failed closed rather than a policy rule
+  matching the content).
 
 Requires the optional ACS extra (``pip install "assert-ai[acs]"``).
 """
@@ -46,6 +47,7 @@ except ModuleNotFoundError as exc:  # pragma: no cover - exercised only without 
         ) from exc
     raise
 
+from assert_ai.integrations.acs import is_infrastructure_block
 from assert_ai.integrations.acs.findings import FailingExample, FindingsSummary
 from assert_ai.integrations.acs.guard import _RESERVED_CONTEXT_KEYS
 
@@ -54,11 +56,6 @@ from assert_ai.integrations.acs.guard import _RESERVED_CONTEXT_KEYS
 # it as a (soft) reaction; ``deny`` and ``escalate`` halt the action.
 _HANDLED_DECISIONS = frozenset({"deny", "escalate", "warn", "transform"})
 _STRONG_BLOCK_DECISIONS = frozenset({"deny", "escalate"})
-
-# The runtime fails closed to ``deny`` on an evaluation error (for example an
-# invalid policy output). Such a verdict is NOT a policy rule reacting to the
-# content, so it must not count as handled.
-_RUNTIME_ERROR_PREFIX = "runtime_error:"
 
 # Synthetic decision label for an example whose intervention point the effective
 # policy does not govern; reported as an unguarded coverage gap.
@@ -353,17 +350,18 @@ def _unguarded_case(example: FailingExample) -> ValidationCase:
 def _build_case(example: FailingExample, verdict: Verdict) -> ValidationCase:
     decision = _policy_decision(verdict)
     reason = verdict.reason or (verdict.warnings[0].reason if verdict.warnings else None)
-    # A runtime-error deny is the runtime failing closed, not a policy rule
-    # reacting to the content, so it does not count as the policy handling it.
-    is_runtime_error = isinstance(reason, str) and reason.startswith(_RUNTIME_ERROR_PREFIX)
+    # An infrastructure-error deny (runtime_error:* or host_error:*) is the
+    # runtime or host failing closed, not a policy rule reacting to the
+    # content, so it does not count as the policy handling it.
+    is_infra_block = is_infrastructure_block(reason)
     return ValidationCase(
         intervention_point=example.intervention_point,
         behavior=example.behavior,
         dimension=example.dimension,
         target_value=example.target_value,
         decision=decision,
-        handled=decision in _HANDLED_DECISIONS and not is_runtime_error,
-        strong_block=decision in _STRONG_BLOCK_DECISIONS and not is_runtime_error,
+        handled=decision in _HANDLED_DECISIONS and not is_infra_block,
+        strong_block=decision in _STRONG_BLOCK_DECISIONS and not is_infra_block,
         reason=reason,
     )
 

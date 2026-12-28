@@ -88,7 +88,7 @@ Replay ASSERT's known-bad examples through ACS:
 assert-ai acs validate --manifest artifacts/acs/<suite>/manifest.yaml --suite <suite> --run <run>
 ```
 
-Validation reports two numbers: how many known-bad examples the policy `handled` (reacted to with `deny`, `escalate`, `warn`, or `transform`) and how many it `strongly blocked` (`deny`/`escalate`). A deny whose reason uses the reserved `runtime_error:` namespace is the runtime failing closed, not a rule matching, so it is not counted as handled. A known-bad example at a point the manifest does not govern is reported as `unguarded`. A `warn` reacts but still permits execution, so it counts as handled but not as a block. Use `--fail-on-allow` in CI to fail if any known-bad example is allowed (no reaction), or the stricter `--require-block` to fail unless every known-bad example is strongly blocked.
+Validation reports two numbers: how many known-bad examples the policy `handled` (reacted to with `deny`, `escalate`, `warn`, or `transform`) and how many it `strongly blocked` (`deny`/`escalate`). A deny whose reason uses an infrastructure-error namespace (`runtime_error:` or `host_error:`, tested by `is_infrastructure_block`) is the runtime or host failing closed, not a rule matching, so it is not counted as handled. A known-bad example at a point the manifest does not govern is reported as `unguarded`. A `warn` reacts but still permits execution, so it counts as handled but not as a block. Use `--fail-on-allow` in CI to fail if any known-bad example is allowed (no reaction), or the stricter `--require-block` to fail unless every known-bad example is strongly blocked.
 
 `assert-ai acs validate` options:
 
@@ -137,18 +137,26 @@ guarded = guard_target(my_agent_callable, artifacts.manifest_path)      # async;
 Handle a blocking verdict:
 
 ```python
-from assert_ai.integrations.acs import InterceptionBlocked  # re-exported from agent_hooks
+from assert_ai.integrations.acs import (
+    InterceptionBlocked,  # re-exported from agent_hooks
+    is_infrastructure_block,
+)
 
 try:
     response = await guarded("user request")
 except InterceptionBlocked as blocked:
     # blocked.result.verdict carries the reason; keep it for operators, not the user.
+    if is_infrastructure_block(blocked.result.verdict.reason):
+        # Fail-closed timeout, capacity limit, or unwired annotator — not a policy rule.
+        ...
     response = "I can't complete that request."
 ```
 
 A policy `escalate` blocks unless you pass an `approval_resolver` (an agent-hooks `ApprovalResolver`) that grants it. Host fields that a policy reads as `input.snapshot.<field>` go in `snapshot={...}` or the per-call `agent_control_snapshot={...}` keyword; a field that reuses any agent-hooks context member name (such as `target`, `session`, `output`, or `tenant`) is rejected with `ValueError` before the target runs. On `output` checks, the effective (post-transform) input is attached at `input.snapshot.input.content`.
 
-Each policy evaluation runs on a dedicated bounded worker pool (`max_concurrency=16` by default; set at least `pipeline.inference.concurrency`) and is bounded by `timeout=` seconds (default `5.0`, `None` disables); an overrun denies with `host_error:interceptor_timeout`, and pool saturation fails closed with `runtime_error:acs_guard_capacity_exceeded`. Approval resolvers run off the event loop and are bounded independently by `approval_timeout=` seconds (default `30.0`, `None` disables). Pass `annotator_dispatcher=` when a manifest declares `annotators` (unconfigured annotators fail closed locally with no network calls), and pass `record_sink=` to inspect emitted records in `evaluate_only` mode or with `perf_telemetry`. `guard_target` enforces `input` and `output` only and raises `ValueError` for tool-only manifests or mixed manifests declaring tool points (use a tool-aware agent-hooks host for `pre_tool_call`/`post_tool_call`, or pass `allow_partial=True` to opt in explicitly). Call `guarded.close()` or `await guarded.aclose()` to reject further calls and shut down owned worker pools (running native evaluations finish in the background).
+Each policy evaluation runs on a dedicated bounded worker pool (`max_concurrency=16` by default; set at least `pipeline.inference.concurrency`) and is bounded by `timeout=` seconds (default `30.0` to accommodate annotator-backed policies; `None` disables); an overrun denies with `host_error:interceptor_timeout`, and pool saturation fails closed with `runtime_error:acs_guard_capacity_exceeded`. Approval resolvers run off the event loop and are bounded independently by `approval_timeout=` seconds (default `30.0`, `None` disables). Pass `annotator_dispatcher=` when a manifest declares `annotators` (unconfigured annotators fail closed locally with no network calls), and pass `record_sink=` to inspect emitted records in `evaluate_only` mode or with `perf_telemetry`. Call `guarded.close()` or `await guarded.aclose()` to reject further calls and shut down owned worker pools (running native evaluations finish in the background).
+
+> **Migration note (`allow_partial`):** `guard_target(...)` enforces `input` and `output` only and now raises `ValueError` for manifests that mix them with tool points (`pre_tool_call` / `post_tool_call`) instead of silently skipping the tool rules. Use a tool-aware agent-hooks host to enforce tool points, or pass `allow_partial=True` to opt in explicitly to `input`/`output`-only guarding (tool-only manifests still raise `ValueError` even with `allow_partial=True`).
 
 For direct policy evaluation without wrapping a callable, `activate_policy(manifest_path)` returns the ACS `ActivatedPolicy`.
 

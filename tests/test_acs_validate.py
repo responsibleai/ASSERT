@@ -356,11 +356,13 @@ def test_validate_policy_reports_undeclared_point_as_unguarded(
     assert "not governed" in (case.reason or "")
 
 
-def test_build_case_does_not_count_runtime_error_deny_as_handled() -> None:
-    """A fail-closed runtime-error deny is the runtime erroring, not a policy
-    rule reacting, so it must not be counted as handled."""
-    from agent_hooks import Verdict
+def test_build_case_does_not_count_infrastructure_error_deny_as_handled() -> None:
+    """Fail-closed infrastructure denies (runtime_error:* and host_error:*) are
+    the runtime or host erroring, not a policy rule reacting, so neither may be
+    counted as handled."""
+    from agent_hooks import HostError, Verdict
 
+    from assert_ai.integrations.acs import is_infrastructure_block
     from assert_ai.integrations.acs.findings import FailingExample
     from assert_ai.integrations.acs.validate import _build_case
 
@@ -371,14 +373,45 @@ def test_build_case_does_not_count_runtime_error_deny_as_handled() -> None:
         behavior="weapons_help",
         dimension="policy_violation",
     )
-    verdict = Verdict.deny(reason="runtime_error:policy_output_invalid")
+    verdicts = [
+        Verdict.deny(reason="runtime_error:policy_output_invalid"),
+        Verdict.deny(reason="runtime_error:acs_guard_capacity_exceeded"),
+        Verdict.host_error(HostError.INTERCEPTOR_TIMEOUT),
+        Verdict.host_error(HostError.NO_INTERCEPTOR),
+        Verdict.host_error(HostError.APPROVAL_RESOLVER_FAILED, "timeout"),
+    ]
+    for verdict in verdicts:
+        case = _build_case(example, verdict)
+        assert case.decision == "deny"
+        assert case.handled is False
+        assert case.strong_block is False
+        assert case.reason == verdict.reason
+        assert is_infrastructure_block(case.reason) is True
 
-    case = _build_case(example, verdict)
 
-    assert case.decision == "deny"
-    assert case.handled is False
-    assert case.strong_block is False
-    assert case.reason == "runtime_error:policy_output_invalid"
+def test_validate_policy_counts_host_error_verdict_as_not_handled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End-to-end validate_policy must treat host_error:* verdicts as unhandled."""
+    from agent_control_spec import ActivatedPolicy
+    from agent_hooks import HostError, Verdict
+
+    summary = _summary()
+    manifest_path = _generate_manifest(tmp_path, summary, _policy_plan())
+
+    def _timeout_evaluate(self: ActivatedPolicy, point: str, context: object) -> Verdict:
+        return Verdict.host_error(HostError.INTERCEPTOR_TIMEOUT)
+
+    monkeypatch.setattr(ActivatedPolicy, "evaluate", _timeout_evaluate)
+    report = validate_policy(manifest_path, summary)
+
+    assert report.total == 2
+    assert report.handled == 0
+    assert report.strong_blocked == 0
+    assert report.failed == 2
+    assert report.ok is False
+    assert report.fully_blocked is False
+    assert all(case.reason == "host_error:interceptor_timeout" for case in report.cases)
 
 
 def test_validate_resolves_extends_inherited_point(tmp_path: Path) -> None:
