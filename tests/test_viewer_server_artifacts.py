@@ -9,7 +9,10 @@ import textwrap
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
+from assert_ai import viewer_read_model
+from assert_ai.core.io import append_jsonl_row, write_json
 from assert_ai.viewer_read_model import ViewerReadModelBuildError, build_run_viewer_artifacts
 from tests.node_runner import node_supports_ts, node_ts_args
 
@@ -24,6 +27,72 @@ JUDGMENT_SRC = ROOT / "viewer" / "src" / "lib" / "judgment.ts"
 PERMISSIBILITY_SRC = ROOT / "viewer" / "src" / "lib" / "permissibility.ts"
 RESULT_VIEW_SRC = ROOT / "viewer" / "src" / "lib" / "result-view.ts"
 TYPES_SRC = ROOT / "viewer" / "src" / "lib" / "types.ts"
+
+
+class ViewerReadModelRecoveryTest(unittest.TestCase):
+    def test_rebuild_ignores_only_an_unfinished_final_run_record(self) -> None:
+        with TemporaryDirectory() as tmp_dir:
+            run_dir = Path(tmp_dir) / "suite" / "run"
+            run_dir.mkdir(parents=True)
+            row = b'{"type":"prompt","test_case_id":"case-1"}\n'
+            (run_dir / "inference_set.jsonl").write_bytes(row)
+            scores = run_dir / "scores.jsonl"
+            tail = b'{"value":"\xe2\x82'
+            scores.write_bytes(row + tail)
+
+            with self.assertLogs("assert_ai.viewer_read_model", level="WARNING"):
+                build_run_viewer_artifacts(run_dir)
+            index = run_dir / ".viewer" / "viewer_score_index.json"
+            self.assertEqual(
+                list(json.loads(index.read_bytes())["items"]), ["prompt:case-1"]
+            )
+
+            scores.write_bytes(row + tail + b"\n")
+            with self.assertRaisesRegex(ViewerReadModelBuildError, "Invalid JSONL"):
+                build_run_viewer_artifacts(run_dir)
+
+    def test_rebuild_rejects_artifact_repaired_after_scan(self) -> None:
+        for filename, index_filename in (
+            ("inference_set.jsonl", "viewer_transcript_index.json"),
+            ("scores.jsonl", "viewer_score_index.json"),
+        ):
+            with self.subTest(filename=filename):
+                self._assert_rebuild_rejects_repaired_artifact(filename, index_filename)
+
+    def _assert_rebuild_rejects_repaired_artifact(
+        self, filename: str, index_filename: str
+    ) -> None:
+        with TemporaryDirectory() as tmp_dir:
+            run_dir = Path(tmp_dir) / "suite" / "run"
+            run_dir.mkdir(parents=True)
+            first = b'{"type":"prompt","test_case_id":"case-1"}\n'
+            second = {"type": "prompt", "test_case_id": "case-2"}
+            (run_dir / "inference_set.jsonl").write_bytes(first)
+            (run_dir / "scores.jsonl").write_bytes(first)
+            if filename == "scores.jsonl":
+                append_jsonl_row(run_dir / "inference_set.jsonl", second)
+            artifact = run_dir / filename
+            artifact.write_bytes(first + b'{"type":"prompt",')
+
+            def write_index_then_repair(path: Path, payload: object) -> None:
+                write_json(path, payload)
+                if path.name == index_filename:
+                    append_jsonl_row(artifact, second)
+
+            cache = run_dir / ".viewer"
+            with (
+                patch.object(viewer_read_model, "write_json", write_index_then_repair),
+                self.assertLogs("assert_ai.viewer_read_model", level="WARNING"),
+                self.assertRaisesRegex(
+                    ViewerReadModelBuildError, "changed during viewer rebuild"
+                ),
+            ):
+                build_run_viewer_artifacts(run_dir)
+            self.assertFalse((cache / "viewer_run_manifest.json").exists())
+
+            build_run_viewer_artifacts(run_dir)
+            index = json.loads((cache / index_filename).read_bytes())
+            self.assertEqual(list(index["items"]), ["prompt:case-1", "prompt:case-2"])
 
 
 @unittest.skipUnless(node_supports_ts(), "node binary lacks TypeScript support (need ≥ 22.6)")

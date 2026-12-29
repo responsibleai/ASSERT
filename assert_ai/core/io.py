@@ -13,7 +13,7 @@ import tempfile
 from importlib.resources import files as _resource_files
 from importlib.resources.abc import Traversable
 from pathlib import Path
-from typing import Any, Dict, Iterable
+from typing import Any, BinaryIO, Dict, Iterable
 
 
 log = logging.getLogger(__name__)
@@ -41,13 +41,38 @@ def write_jsonl(path: Path, rows: Iterable[Dict[str, Any]]) -> None:
     _atomic_write_text(path, text)
 
 
-def append_jsonl_row(path: Path, row: Dict[str, Any]) -> None:
+def append_jsonl_row(path: Path, row: dict[str, Any]) -> None:
+    """Append a record to a run artifact owned by a single stage writer."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps(row, ensure_ascii=False) + "\n"
-    with path.open("a", encoding="utf-8") as handle:
+    line = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
+    with path.open("a+b") as handle:
+        end = handle.seek(0, os.SEEK_END)
+        if end:
+            handle.seek(-1, os.SEEK_END)
+            if handle.read(1) != b"\n":
+                start = _final_line_start(handle, end)
+                handle.seek(start)
+                try:
+                    json.loads(handle.read(end - start).decode("utf-8"))
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    handle.truncate(start)
+                    log.warning("%s: Removed an incomplete final JSONL record before appending", path)
+                else:
+                    line = b"\n" + line
         handle.write(line)
         handle.flush()
         os.fsync(handle.fileno())
+
+
+def _final_line_start(handle: BinaryIO, end: int) -> int:
+    while end:
+        start = max(0, end - 64 * 1024)
+        handle.seek(start)
+        newline = handle.read(end - start).rfind(b"\n")
+        if newline >= 0:
+            return start + newline + 1
+        end = start
+    return 0
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -122,18 +147,21 @@ def slugify(text: str) -> str:
 
 
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
-    """Load JSONL records from disk. Returns empty list if file missing."""
+    """Load intact JSONL artifact records, warning about malformed lines."""
     if not path.exists():
         return []
     rows: list[dict[str, Any]] = []
-    for i, line in _iter_nonempty_lines(path):
-        try:
-            row = json.loads(line)
-        except json.JSONDecodeError as exc:
-            log.warning("%s:%d: %s", path, i, exc)
-            continue
-        if isinstance(row, dict):
-            rows.append(row)
+    with path.open("rb") as handle:
+        for i, line in enumerate(handle, 1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line.decode("utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                log.warning("%s:%d: %s", path, i, exc)
+                continue
+            if isinstance(row, dict):
+                rows.append(row)
     return rows
 
 
