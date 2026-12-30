@@ -36,6 +36,7 @@ export interface RunStatusPayload extends PersistedRunState {
 	suiteId: string;
 	runId: string;
 	startupFailed?: true;
+	signal?: string | null;
 }
 
 function toUiStageStatus(status: unknown): UiStageStatus {
@@ -113,11 +114,16 @@ function loadStartupFailure(suiteId: string, runId: string): RunStatusPayload | 
 		if (isMissingError(error)) return null;
 		throw error;
 	}
-	if (
-		!receipt || typeof receipt !== 'object' || !('exitCode' in receipt) ||
-		(receipt.exitCode !== null &&
-			(typeof receipt.exitCode !== 'number' || !Number.isSafeInteger(receipt.exitCode)))
-	) {
+	if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt) || !('exitCode' in receipt)) {
+		throw new ArtifactParseError(failurePath, 'json', `Invalid startup failure data in ${failurePath}`);
+	}
+	const record = receipt as Record<string, unknown>;
+	const exitCode = record.exitCode;
+	if (exitCode !== null && (typeof exitCode !== 'number' || !Number.isSafeInteger(exitCode))) {
+		throw new ArtifactParseError(failurePath, 'json', `Invalid startup failure data in ${failurePath}`);
+	}
+	const signal = record.signal;
+	if (signal !== undefined && signal !== null && (typeof signal !== 'string' || signal.trim().length === 0)) {
 		throw new ArtifactParseError(failurePath, 'json', `Invalid startup failure data in ${failurePath}`);
 	}
 	return {
@@ -127,7 +133,8 @@ function loadStartupFailure(suiteId: string, runId: string): RunStatusPayload | 
 		startupFailed: true,
 		currentStage: null,
 		stages: {},
-		exitCode: receipt.exitCode,
+		exitCode,
+		...(signal !== undefined ? { signal } : {}),
 		startedAt: null,
 		heartbeatAt: null
 	};

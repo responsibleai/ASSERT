@@ -10,6 +10,7 @@ let status = $state<string>('connecting');
 let currentStage = $state<string | null>(null);
 let stages = $state<Record<string, string>>({});
 let exitCode = $state<number | null>(null);
+let signal = $state<string | null>(null);
 let startupFailed = $state(false);
 let startedAt = $state<string | null>(null);
 let elapsed = $state('');
@@ -97,9 +98,10 @@ status = d.status;
 currentStage = d.currentStage;
 stages = d.stages;
 exitCode = d.exitCode;
+signal = d.signal ?? null;
 startupFailed = d.startupFailed === true;
 if (d.startedAt && !startedAt) startedAt = d.startedAt;
-if (d.status !== 'running' && statusPollTimer) {
+if (d.status !== 'running' && !d.startupFailed && statusPollTimer) {
 clearInterval(statusPollTimer);
 statusPollTimer = null;
 }
@@ -161,6 +163,10 @@ View evaluation results
 {:else if status === 'failed' && exitCode !== null}
 <span class="inline-flex items-center gap-1 rounded-full bg-score-fail/10 px-2.5 py-0.5 text-xs text-score-fail">
 Exit code: {exitCode}
+</span>
+{:else if status === 'failed' && exitCode === null && signal}
+<span class="inline-flex items-center gap-1 rounded-full bg-score-fail/10 px-2.5 py-0.5 text-xs text-score-fail">
+Signal: {signal}
 </span>
 {/if}
 </div>

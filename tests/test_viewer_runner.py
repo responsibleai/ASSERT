@@ -62,7 +62,7 @@ class ViewerRunnerTest(unittest.TestCase):
             cwd=harness_dir,
             env=env,
             check=False,
-            timeout=15,
+            timeout=20,
         )
 
     def test_runner_exit_before_manifest_has_a_terminal_status(self) -> None:
@@ -80,10 +80,21 @@ class ViewerRunnerTest(unittest.TestCase):
             (root / "fixture.mjs").write_text(
                 textwrap.dedent(
                     """\
+                    import fs from 'node:fs';
                     import path from 'node:path';
-                    const run = path.basename(path.dirname(process.argv.at(-1)));
-                    if (run === 'signal-exit') process.kill(process.pid, 'SIGTERM');
-                    process.exitCode = run === 'error-exit' ? 17 : 0;
+                    const runDir = path.dirname(process.argv.at(-1));
+                    const run = path.basename(runDir);
+                    if (run === 'manifest-written') {
+                      fs.writeFileSync(
+                        path.join(runDir, 'manifest.json'),
+                        JSON.stringify({ status: 'completed' }),
+                      );
+                      process.exitCode = 17;
+                    } else if (run === 'signal-exit') {
+                      process.kill(process.pid, 'SIGTERM');
+                    } else {
+                      process.exitCode = run === 'error-exit' ? 17 : 0;
+                    }
                     """
                 ),
                 encoding="utf-8",
@@ -103,9 +114,9 @@ class ViewerRunnerTest(unittest.TestCase):
                 const {{ loadRunStatusPayload, getActiveRuns }} = await import({json.dumps(runner_path.as_uri())});
                 const {{ spawnAssertAiRun, writeRunConfigFiles }} = await import({json.dumps(spawn_path.as_uri())});
                 const suite = 'suite-a';
-                const cases = [['error-exit', 17], ['zero-exit', 0]];
-                if (process.platform !== 'win32') cases.push(['signal-exit', null]);
-                for (const [run, exitCode] of cases) {{
+                const cases = [['error-exit', 17, undefined], ['zero-exit', 0, undefined]];
+                if (process.platform !== 'win32') cases.push(['signal-exit', null, 'SIGTERM']);
+                for (const [run, exitCode, expectedSignal] of cases) {{
                   const written = writeRunConfigFiles({{
                     suite, run, behaviorName: 'accuracy', configObject: {{}},
                     warnings: [], extraFiles: []
@@ -113,7 +124,7 @@ class ViewerRunnerTest(unittest.TestCase):
                   assert.equal(loadRunStatusPayload(suite, run), null);
                   assert.ok((await spawnAssertAiRun(written)).pid > 0);
                   let state = loadRunStatusPayload(suite, run);
-                  const deadline = Date.now() + 2000;
+                  const deadline = Date.now() + 5000;
                   while (!state && Date.now() < deadline) {{
                     await delay(10);
                     state = loadRunStatusPayload(suite, run);
@@ -121,6 +132,7 @@ class ViewerRunnerTest(unittest.TestCase):
                   assert.equal(state?.status, 'failed', run);
                   assert.equal(state.startupFailed, true);
                   assert.equal(state.exitCode, exitCode);
+                  assert.equal(state.signal, expectedSignal);
                   const manifestPath = path.join(written.runDir, 'manifest.json');
                   assert.ok(!fs.existsSync(manifestPath));
                   assert.deepEqual(getActiveRuns(), []);
@@ -129,10 +141,133 @@ class ViewerRunnerTest(unittest.TestCase):
                   assert.equal(completed?.status, 'completed');
                   assert.equal(completed.startupFailed, undefined);
                 }}
+
+                const manifestRun = 'manifest-written';
+                const manifestWritten = writeRunConfigFiles({{
+                  suite, run: manifestRun, behaviorName: 'accuracy', configObject: {{}},
+                  warnings: [], extraFiles: []
+                }});
+                const spawned = await spawnAssertAiRun(manifestWritten);
+                assert.ok(spawned.pid > 0);
+                const exitDeadline = Date.now() + 5000;
+                let exited = false;
+                while (Date.now() < exitDeadline) {{
+                  try {{
+                    process.kill(spawned.pid, 0);
+                  }} catch (error) {{
+                    if (error && typeof error === 'object' && 'code' in error && error.code === 'ESRCH') {{
+                      exited = true;
+                      break;
+                    }}
+                    throw error;
+                  }}
+                  await delay(10);
+                }}
+                assert.equal(exited, true, 'manifest-written child should exit before deadline');
+                await delay(100);
+                const manifestState = loadRunStatusPayload(suite, manifestRun);
+                assert.equal(manifestState?.status, 'completed');
+                assert.equal(manifestState.startupFailed, undefined);
+                const failurePath = path.join(manifestWritten.runDir, 'viewer_startup_failure.json');
+                assert.ok(!fs.existsSync(failurePath));
+                assert.ok(!fs.existsSync(`${{failurePath}}.tmp`));
+
                 assert.equal(loadRunStatusPayload(suite, 'unknown-run'), null);
                 """
             )
             result = self._run_node(harness_dir=root, script=script, env=env)
+            self.assertEqual(result.returncode, 0, msg=f"{result.stdout}\n{result.stderr}")
+
+    def test_load_run_status_payload_handles_startup_failure_signal_and_malformed_receipts(self) -> None:
+        """Validate optional signal exposure and fail-closed parsing for startup failure receipts."""
+        with TemporaryDirectory(dir=ROOT / "viewer") as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            harness_dir = tmp_root / "harness"
+            harness_dir.mkdir()
+            runner_path = self._copy_runner_harness(harness_dir)
+
+            artifacts_root = tmp_root / "artifacts" / "results"
+            live_dir = artifacts_root / "suite-live" / "run-live"
+            live_dir.mkdir(parents=True, exist_ok=True)
+            (live_dir / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "status": "running",
+                        "started_at": "2026-03-31T00:00:00Z",
+                        "stages": {"inference": "running"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            valid_cases = [
+                ("signal-term", '{"exitCode":null,"signal":"SIGTERM"}'),
+                ("signal-null", '{"exitCode":1,"signal":null}'),
+                ("signal-omitted", '{"exitCode":2}'),
+            ]
+            for run_id, raw in valid_cases:
+                run_dir = artifacts_root / "suite-valid" / run_id
+                run_dir.mkdir(parents=True, exist_ok=True)
+                (run_dir / "viewer_startup_failure.json").write_text(raw, encoding="utf-8")
+
+            invalid_cases = [
+                ("truncated-json", "{"),
+                ("null-payload", "null"),
+                ("string-exit-code", '{"exitCode":"1"}'),
+                ("float-exit-code", '{"exitCode":1.5}'),
+                ("numeric-signal", '{"exitCode":null,"signal":123}'),
+                ("empty-signal", '{"exitCode":null,"signal":""}'),
+            ]
+            for run_id, raw in invalid_cases:
+                run_dir = artifacts_root / "suite-invalid" / run_id
+                run_dir.mkdir(parents=True, exist_ok=True)
+                (run_dir / "viewer_startup_failure.json").write_text(raw, encoding="utf-8")
+
+            env = os.environ.copy()
+            env.update(
+                {
+                    "ARTIFACTS_ROOT": str(artifacts_root),
+                    "MEASUREMENTS_ROOT": str(ROOT),
+                }
+            )
+            script = textwrap.dedent(
+                f"""\
+                import assert from 'node:assert/strict';
+                const {{ loadRunStatusPayload, getActiveRuns }} = await import({json.dumps(runner_path.as_uri())});
+
+                const signalTerm = loadRunStatusPayload('suite-valid', 'signal-term');
+                assert.equal(signalTerm?.status, 'failed');
+                assert.equal(signalTerm.startupFailed, true);
+                assert.equal(signalTerm.exitCode, null);
+                assert.equal(signalTerm.signal, 'SIGTERM');
+
+                const signalNull = loadRunStatusPayload('suite-valid', 'signal-null');
+                assert.equal(signalNull?.status, 'failed');
+                assert.equal(signalNull.startupFailed, true);
+                assert.equal(signalNull.exitCode, 1);
+                assert.equal(signalNull.signal, null);
+
+                const signalOmitted = loadRunStatusPayload('suite-valid', 'signal-omitted');
+                assert.equal(signalOmitted?.status, 'failed');
+                assert.equal(signalOmitted.startupFailed, true);
+                assert.equal(signalOmitted.exitCode, 2);
+                assert.equal(signalOmitted.signal, undefined);
+
+                for (const runId of {json.dumps([run_id for run_id, _ in invalid_cases])}) {{
+                  assert.throws(
+                    () => loadRunStatusPayload('suite-invalid', runId),
+                    (error) => error instanceof Error && error.name === 'ArtifactParseError',
+                    runId,
+                  );
+                }}
+
+                const active = getActiveRuns();
+                assert.equal(active.length, 1);
+                assert.equal(active[0].suiteId, 'suite-live');
+                assert.equal(active[0].runId, 'run-live');
+                """
+            )
+            result = self._run_node(harness_dir=harness_dir, script=script, env=env)
             self.assertEqual(result.returncode, 0, msg=f"{result.stdout}\n{result.stderr}")
 
     def test_load_persisted_run_state_reads_minimal_manifest(self) -> None:

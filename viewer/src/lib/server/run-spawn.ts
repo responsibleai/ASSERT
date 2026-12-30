@@ -1046,7 +1046,11 @@ export async function estimateAssertAiRun(
 	}
 }
 
-function writeStartupFailure(runDir: string, exitCode: number | null): void {
+function writeStartupFailure(
+	runDir: string,
+	exitCode: number | null,
+	signal: NodeJS.Signals | null = null
+): void {
 	const failurePath = path.join(runDir, RUN_STARTUP_FAILURE_FILE);
 	const temporaryPath = `${failurePath}.tmp`;
 	let ownsTemporaryFile = false;
@@ -1055,7 +1059,8 @@ function writeStartupFailure(runDir: string, exitCode: number | null): void {
 		const fd = fs.openSync(temporaryPath, 'wx');
 		ownsTemporaryFile = true;
 		try {
-			fs.writeFileSync(fd, JSON.stringify({ exitCode }), 'utf-8');
+			const payload = signal ? { exitCode, signal } : { exitCode };
+			fs.writeFileSync(fd, JSON.stringify(payload), 'utf-8');
 		} finally {
 			fs.closeSync(fd);
 		}
@@ -1145,7 +1150,7 @@ export function spawnAssertAiRun(written: WrittenRun): Promise<SpawnedRun> {
 					// PID file is best-effort; don't fail the spawn over it.
 				}
 			}
-			child.once('exit', (code) => writeStartupFailure(written.runDir, code));
+			child.once('exit', (code, signal) => writeStartupFailure(written.runDir, code, signal));
 			child.unref();
 			resolve({ pid: child.pid ?? -1, command: resolved.command, args: resolved.args });
 		};
