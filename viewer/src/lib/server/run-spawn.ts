@@ -36,12 +36,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import {
-	ArtifactParseError,
-	SUITE_POLICY_FILE,
 	isSafeArtifactId,
-	readJsonFile,
+	readSavedBehavior,
 	requireSafeId,
 	runDirPath,
+	savedBehaviorKey,
+	slugifyArtifactId as slugifyIdentifier,
 	suiteDirPath
 } from './artifacts.js';
 import { ARTIFACTS_ROOT, MEASUREMENTS_ROOT } from './config.js';
@@ -260,21 +260,9 @@ function loadExistingInferenceTarget(suite: string): Record<string, unknown> | n
 }
 
 function loadSavedBehaviorDefinition(suiteId: string, name: string): string | null {
-	if (!isSafeArtifactId(suiteId)) return null;
-
-	try {
-		const taxonomy = asRecord(readJsonFile<unknown>(
-			path.join(suiteDirPath(suiteId), SUITE_POLICY_FILE),
-			{ missingOk: true }
-		));
-		const savedBehavior = asRecord(taxonomy.behavior ?? taxonomy.risk);
-		const { definition } = savedBehavior;
-		return trimOrEmpty(savedBehavior.name) === name &&
-			typeof definition === 'string' && definition.trim() ? definition : null;
-	} catch (error) {
-		if (error instanceof ArtifactParseError) return null;
-		throw error;
-	}
+	const saved = readSavedBehavior(suiteId);
+	if (!saved) return null;
+	return savedBehaviorKey(saved.name) === savedBehaviorKey(name) ? saved.definition : null;
 }
 
 export function normalizeWizardPayload(raw: unknown): NormalizedRun {
@@ -307,7 +295,7 @@ export function normalizeWizardPayload(raw: unknown): NormalizedRun {
 				behaviorDefinition = definition;
 			}
 		} else if (payload.source === 'existing') {
-			// A rerun can reuse suite artifacts without a catalog definition.
+			// Keep existing-suite rerun config generation unchanged even when no saved taxonomy is available.
 			behaviorDefinition = `Behavior: ${behaviorRawName}\n\n(Imported from a previously-defined suite.)`;
 		}
 	} else if (behavior.mode === 'create') {
@@ -1192,13 +1180,6 @@ function toNumberOrUndef(value: unknown): number | undefined {
 	const n = typeof value === 'number' ? value : Number(value);
 	if (!Number.isFinite(n)) return undefined;
 	return n;
-}
-
-function slugifyIdentifier(value: string): string {
-	const lowered = value.toLowerCase().trim();
-	const replaced = lowered.replace(/[^a-z0-9._-]+/g, '_').replace(/_+/g, '_');
-	const stripped = replaced.replace(/^[._-]+/, '').replace(/[._-]+$/, '');
-	return isSafeArtifactId(stripped) ? stripped : '';
 }
 
 function snakeIdentifier(value: string): string {

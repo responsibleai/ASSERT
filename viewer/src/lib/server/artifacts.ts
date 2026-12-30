@@ -172,6 +172,11 @@ function isMissingError(error: unknown): boolean {
 	return Boolean(error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT');
 }
 
+function isInvalidPathTypeError(error: unknown): boolean {
+	const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+	return code === 'ENOTDIR' || code === 'EISDIR';
+}
+
 function readTextFile(filePath: string, { missingOk = false }: { missingOk?: boolean } = {}): string | null {
 	try {
 		return fs.readFileSync(filePath, 'utf-8');
@@ -558,6 +563,44 @@ function readObject(value: unknown): Record<string, unknown> | null {
 	return value && typeof value === 'object' && !Array.isArray(value)
 		? (value as Record<string, unknown>)
 		: null;
+}
+
+export interface SavedBehavior {
+	name: string;
+	definition: string;
+}
+
+export function slugifyArtifactId(value: string): string {
+	const lowered = value.toLowerCase().trim();
+	const replaced = lowered.replace(/[^a-z0-9._-]+/g, '_').replace(/_+/g, '_');
+	const stripped = replaced.replace(/^[._-]+/, '').replace(/[._-]+$/, '');
+	return isSafeArtifactId(stripped) ? stripped : '';
+}
+
+export function savedBehaviorKey(name: string): string {
+	const trimmed = name.trim();
+	return slugifyArtifactId(trimmed) || trimmed;
+}
+
+export function readSavedBehavior(suiteId: string): SavedBehavior | null {
+	if (!isSafeArtifactId(suiteId)) return null;
+
+	let rawTaxonomy: unknown;
+	try {
+		rawTaxonomy = readJsonFile<unknown>(path.join(suiteDirPath(suiteId), SUITE_POLICY_FILE), {
+			missingOk: true
+		});
+	} catch (error) {
+		if (error instanceof ArtifactParseError || isInvalidPathTypeError(error)) return null;
+		throw error;
+	}
+
+	const taxonomy = readObject(rawTaxonomy);
+	const savedBehavior = readObject(taxonomy?.behavior ?? taxonomy?.risk);
+	const name = typeof savedBehavior?.name === 'string' ? savedBehavior.name.trim() : '';
+	const definition = typeof savedBehavior?.definition === 'string' ? savedBehavior.definition : '';
+	if (!name || !definition.trim()) return null;
+	return { name, definition };
 }
 
 export function loadRunJudgeTaxonomy(config: Record<string, unknown> | null): Taxonomy | null {

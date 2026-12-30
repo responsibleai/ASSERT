@@ -2,22 +2,26 @@
 // Licensed under the MIT License.
 
 import { json } from '@sveltejs/kit';
-import { listSuites, loadPolicy } from '$lib/server/data.js';
+import { ARTIFACTS_ROOT } from '$lib/server/config.js';
+import {
+	listSubdirectories,
+	readSavedBehavior,
+	savedBehaviorKey
+} from '$lib/server/artifacts.js';
 import type { RequestHandler } from './$types.js';
 
 export const GET: RequestHandler = async () => {
-	const suites = listSuites();
 	const seen = new Map<string, { name: string; definition: string; suiteId: string }>();
 
-	for (const suite of suites) {
-		const taxonomy = loadPolicy(suite.suite_id);
-		const behavior = taxonomy?.behavior;
-		if (!behavior?.name) continue;
-		if (seen.has(behavior.name)) continue;
-		seen.set(behavior.name, {
+	for (const suiteId of listSubdirectories(ARTIFACTS_ROOT)) {
+		const behavior = readSavedBehavior(suiteId);
+		if (!behavior) continue;
+		const key = savedBehaviorKey(behavior.name);
+		if (seen.has(key)) continue;
+		seen.set(key, {
 			name: behavior.name,
-			definition: behavior.definition ?? '',
-			suiteId: suite.suite_id
+			definition: behavior.definition,
+			suiteId
 		});
 	}
 
