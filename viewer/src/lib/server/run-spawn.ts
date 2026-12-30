@@ -36,7 +36,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import {
+	ArtifactParseError,
+	SUITE_POLICY_FILE,
 	isSafeArtifactId,
+	readJsonFile,
 	requireSafeId,
 	runDirPath,
 	suiteDirPath
@@ -256,6 +259,24 @@ function loadExistingInferenceTarget(suite: string): Record<string, unknown> | n
 	return Object.keys(targetRecord).length > 0 ? cloneRecord(targetRecord) : null;
 }
 
+function loadSavedBehaviorDefinition(suiteId: string, name: string): string | null {
+	if (!isSafeArtifactId(suiteId)) return null;
+
+	try {
+		const taxonomy = asRecord(readJsonFile<unknown>(
+			path.join(suiteDirPath(suiteId), SUITE_POLICY_FILE),
+			{ missingOk: true }
+		));
+		const savedBehavior = asRecord(taxonomy.behavior ?? taxonomy.risk);
+		const { definition } = savedBehavior;
+		return trimOrEmpty(savedBehavior.name) === name &&
+			typeof definition === 'string' && definition.trim() ? definition : null;
+	} catch (error) {
+		if (error instanceof ArtifactParseError) return null;
+		throw error;
+	}
+}
+
 export function normalizeWizardPayload(raw: unknown): NormalizedRun {
 	const errors: string[] = [];
 	const warnings: string[] = [];
@@ -275,11 +296,20 @@ export function normalizeWizardPayload(raw: unknown): NormalizedRun {
 		behaviorRawName = trimOrEmpty(behavior.name);
 		if (!behaviorRawName) {
 			errors.push('behavior.name is required when behavior.mode is "existing".');
+		} else if (payload.source === 'new') {
+			const definition = loadSavedBehaviorDefinition(trimOrEmpty(behavior.suiteId), behaviorRawName);
+			if (definition === null) {
+				errors.push(
+					'The selected saved behavior definition is unavailable. ' +
+						'Reload the wizard and select it again, or enter a new definition.'
+				);
+			} else {
+				behaviorDefinition = definition;
+			}
+		} else if (payload.source === 'existing') {
+			// A rerun can reuse suite artifacts without a catalog definition.
+			behaviorDefinition = `Behavior: ${behaviorRawName}\n\n(Imported from a previously-defined suite.)`;
 		}
-		// The catalog endpoint doesn't forward the source definition; write a
-		// short stub. When reusing an existing suite the systematize stage
-		// short-circuits anyway because its outputs already exist on disk.
-		behaviorDefinition = `Behavior: ${behaviorRawName}\n\n(Imported from a previously-defined suite.)`;
 	} else if (behavior.mode === 'create') {
 		behaviorRawName = trimOrEmpty(behavior.name);
 		behaviorDefinition = trimOrEmpty(behavior.definition);

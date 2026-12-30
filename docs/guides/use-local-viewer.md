@@ -18,6 +18,8 @@ The "Create new evaluation" flow guides you through selecting source artifacts a
 
 First, define your behavior name and description, or re-use one that you've already run before from a different evaluation suite. Select your target type that you'd like to evaluate (currently a hosted model or prompt agent supported only), and fill in the application context and system prompt used by your model or prompt agent.
 
+When you generate a new suite from a saved behavior, both the token estimate and the run use the definition from its source suite. If the viewer reports that the definition is unavailable, reload the wizard and select the behavior again, or enter the definition as a new behavior.
+
 ![Create new run step 1](../../assets/create-new-run-1.png)
 
 ### 2. Category and evaluation set

@@ -21,6 +21,70 @@ CONFIG_SRC = ROOT / "viewer" / "src" / "lib" / "server" / "config.ts"
 
 @unittest.skipUnless(node_supports_ts(), "node binary lacks TypeScript support (need >= 22.6)")
 class ViewerRunSpawnTest(unittest.TestCase):
+    def test_new_suite_uses_selected_saved_behavior_definition(self) -> None:
+        """Use the saved definition for new categories, or reject an unavailable selection."""
+        with TemporaryDirectory(dir=ROOT / "viewer") as tmp_dir:
+            root = Path(tmp_dir)
+            for source in (RUN_SPAWN_SRC, ARTIFACTS_SRC, CONFIG_SRC):
+                (root / source.name).write_text(
+                    source.read_text(encoding="utf-8")
+                    .replace("./artifacts.js", "./artifacts.ts")
+                    .replace("./config.js", "./config.ts"),
+                    encoding="utf-8",
+                )
+            artifacts_root = root / "results"
+            definition = "Answer from the notes only.\nIf absent, say you cannot tell.\n"
+            saved_behavior = {"name": "accuracy", "definition": definition}
+            for suite_id, taxonomy in (
+                ("saved-suite", json.dumps({"behavior": saved_behavior})),
+                ("legacy-suite", json.dumps({"risk": saved_behavior})),
+                ("changed-suite", json.dumps({"behavior": {**saved_behavior, "name": "different"}})),
+                ("blank-suite", json.dumps({"behavior": {**saved_behavior, "definition": " "}})),
+                ("damaged-suite", "{"),
+            ):
+                suite_dir = artifacts_root / suite_id
+                suite_dir.mkdir(parents=True)
+                (suite_dir / "taxonomy.json").write_text(taxonomy, encoding="utf-8")
+            env = {**os.environ, "ARTIFACTS_ROOT": str(artifacts_root)}
+            script = textwrap.dedent(
+                f"""\
+                import assert from 'node:assert/strict';
+                const {{ normalizeWizardPayload, WizardValidationError }} =
+                  await import({json.dumps((root / RUN_SPAWN_SRC.name).as_uri())});
+                const payload = (suiteId) => ({{
+                  behavior: {{ mode: 'existing', name: 'accuracy', suiteId }},
+                  source: 'new', suiteId: 'new-suite', runId: 'v1', evaluationTarget: 'model',
+                  applicationContext: 'An assistant with reference notes.',
+                  systematize: {{ config: {{ model: 'local/model' }} }},
+                  inferencePipeline: {{
+                    promptEval: true, config: {{ targetModel: 'local/model', judgeModel: 'local/judge' }}
+                  }}
+                }});
+
+                for (const suiteId of ['saved-suite', 'legacy-suite']) {{
+                  assert.deepEqual(normalizeWizardPayload(payload(suiteId)).configObject.behavior,
+                    {{ name: 'accuracy', description: {json.dumps(definition)} }});
+                }}
+                for (const suiteId of [undefined, 'changed-suite', 'blank-suite', 'damaged-suite', 'missing-suite']) {{
+                  assert.throws(
+                    () => normalizeWizardPayload(payload(suiteId)),
+                    error => error instanceof WizardValidationError && /saved behavior/i.test(error.message)
+                  );
+                }}
+                """
+            )
+            result = subprocess.run(
+                ["node", *node_ts_args(), "--input-type=module"],
+                input=script,
+                text=True,
+                capture_output=True,
+                cwd=root,
+                env=env,
+                check=False,
+                timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, msg=f"{result.stdout}\n{result.stderr}")
+
     def test_custom_roots_match_estimation_submission_and_execution(self) -> None:
         for relative_root in (False, True):
             with self.subTest(relative_root=relative_root), TemporaryDirectory(
