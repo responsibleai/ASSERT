@@ -653,8 +653,9 @@ assert-ai acs validate --manifest "artifacts/acs/$suite/manifest.yaml" \
 
 **Zero replayed examples cannot demonstrate enforcement**, even if validation
 exits successfully. For replayed examples, compare `handled` and `strongly blocked`.
-Use `--require-block` in a gate to fail unless every known-bad example is
-strongly blocked, or `--fail-on-allow` to fail if any is allowed.
+Use `--require-block` to require strong blocking of every replayed example,
+or `--fail-on-allow` to fail on any unhandled replay. Both gates also fail
+if a behavior finding has no replayable example.
 
 **Offline `validate` only exercises deterministic rules.** It wires no annotator
 dispatcher, so `input.annotations.*` is never populated and **annotator-based
