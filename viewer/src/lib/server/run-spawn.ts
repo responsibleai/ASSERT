@@ -37,8 +37,11 @@ import path from 'node:path';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import {
 	isSafeArtifactId,
+	readSavedBehavior,
 	requireSafeId,
 	runDirPath,
+	savedBehaviorKey,
+	slugifyArtifactId as slugifyIdentifier,
 	suiteDirPath
 } from './artifacts.js';
 import { ARTIFACTS_ROOT, MEASUREMENTS_ROOT } from './config.js';
@@ -256,6 +259,12 @@ function loadExistingInferenceTarget(suite: string): Record<string, unknown> | n
 	return Object.keys(targetRecord).length > 0 ? cloneRecord(targetRecord) : null;
 }
 
+function loadSavedBehaviorDefinition(suiteId: string, name: string): string | null {
+	const saved = readSavedBehavior(suiteId);
+	if (!saved) return null;
+	return savedBehaviorKey(saved.name) === savedBehaviorKey(name) ? saved.definition : null;
+}
+
 export function normalizeWizardPayload(raw: unknown): NormalizedRun {
 	const errors: string[] = [];
 	const warnings: string[] = [];
@@ -275,11 +284,20 @@ export function normalizeWizardPayload(raw: unknown): NormalizedRun {
 		behaviorRawName = trimOrEmpty(behavior.name);
 		if (!behaviorRawName) {
 			errors.push('behavior.name is required when behavior.mode is "existing".');
+		} else if (payload.source === 'new') {
+			const definition = loadSavedBehaviorDefinition(trimOrEmpty(behavior.suiteId), behaviorRawName);
+			if (definition === null) {
+				errors.push(
+					'The selected saved behavior definition is unavailable. ' +
+						'Reload the wizard and select it again, or enter a new definition.'
+				);
+			} else {
+				behaviorDefinition = definition;
+			}
+		} else if (payload.source === 'existing') {
+			// Keep existing-suite rerun config generation unchanged even when no saved taxonomy is available.
+			behaviorDefinition = `Behavior: ${behaviorRawName}\n\n(Imported from a previously-defined suite.)`;
 		}
-		// The catalog endpoint doesn't forward the source definition; write a
-		// short stub. When reusing an existing suite the systematize stage
-		// short-circuits anyway because its outputs already exist on disk.
-		behaviorDefinition = `Behavior: ${behaviorRawName}\n\n(Imported from a previously-defined suite.)`;
 	} else if (behavior.mode === 'create') {
 		behaviorRawName = trimOrEmpty(behavior.name);
 		behaviorDefinition = trimOrEmpty(behavior.definition);
@@ -1162,13 +1180,6 @@ function toNumberOrUndef(value: unknown): number | undefined {
 	const n = typeof value === 'number' ? value : Number(value);
 	if (!Number.isFinite(n)) return undefined;
 	return n;
-}
-
-function slugifyIdentifier(value: string): string {
-	const lowered = value.toLowerCase().trim();
-	const replaced = lowered.replace(/[^a-z0-9._-]+/g, '_').replace(/_+/g, '_');
-	const stripped = replaced.replace(/^[._-]+/, '').replace(/[._-]+$/, '');
-	return isSafeArtifactId(stripped) ? stripped : '';
 }
 
 function snakeIdentifier(value: string): string {

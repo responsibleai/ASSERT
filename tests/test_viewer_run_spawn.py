@@ -17,10 +17,241 @@ ROOT = Path(__file__).resolve().parents[1]
 RUN_SPAWN_SRC = ROOT / "viewer" / "src" / "lib" / "server" / "run-spawn.ts"
 ARTIFACTS_SRC = ROOT / "viewer" / "src" / "lib" / "server" / "artifacts.ts"
 CONFIG_SRC = ROOT / "viewer" / "src" / "lib" / "server" / "config.ts"
+BEHAVIORS_ROUTE_SRC = ROOT / "viewer" / "src" / "routes" / "api" / "behaviors" / "+server.ts"
+SUITE_CONFIG_ROUTE_SRC = (
+    ROOT / "viewer" / "src" / "routes" / "api" / "suites" / "[suite_id]" / "config" / "+server.ts"
+)
 
 
 @unittest.skipUnless(node_supports_ts(), "node binary lacks TypeScript support (need >= 22.6)")
 class ViewerRunSpawnTest(unittest.TestCase):
+    def test_new_suite_uses_selected_saved_behavior_definition(self) -> None:
+        """Use the saved definition for new categories, or reject an unavailable selection."""
+        with TemporaryDirectory(dir=ROOT / "viewer") as tmp_dir:
+            root = Path(tmp_dir)
+            for source in (RUN_SPAWN_SRC, ARTIFACTS_SRC, CONFIG_SRC):
+                (root / source.name).write_text(
+                    source.read_text(encoding="utf-8")
+                    .replace("./artifacts.js", "./artifacts.ts")
+                    .replace("./config.js", "./config.ts"),
+                    encoding="utf-8",
+                )
+            artifacts_root = root / "results"
+            definition = "Answer from the notes only.\nIf absent, say you cannot tell.\n"
+            saved_behavior = {"name": "accuracy", "definition": definition}
+            for suite_id, taxonomy in (
+                ("saved-suite", json.dumps({"behavior": saved_behavior})),
+                ("legacy-suite", json.dumps({"risk": saved_behavior})),
+                ("display-suite", json.dumps({"behavior": {"name": "Answer Accuracy", "definition": definition}})),
+                ("underscore-suite", json.dumps({"behavior": {"name": "Answer_Accuracy", "definition": definition}})),
+                ("weapon-suite", json.dumps({"behavior": {"name": "weapon safety", "definition": definition}})),
+                ("changed-suite", json.dumps({"behavior": {**saved_behavior, "name": "different"}})),
+                ("blank-suite", json.dumps({"behavior": {**saved_behavior, "definition": " "}})),
+                ("damaged-suite", "{"),
+            ):
+                suite_dir = artifacts_root / suite_id
+                suite_dir.mkdir(parents=True)
+                (suite_dir / "taxonomy.json").write_text(taxonomy, encoding="utf-8")
+
+            # Real taxonomies outside artifacts_root and inside a nested path must still be rejected.
+            outside_suite = root / "outside-suite"
+            outside_suite.mkdir(parents=True)
+            (outside_suite / "taxonomy.json").write_text(
+                json.dumps({"behavior": saved_behavior}), encoding="utf-8"
+            )
+            nested_suite = artifacts_root / "saved-suite" / "nested"
+            nested_suite.mkdir(parents=True)
+            (nested_suite / "taxonomy.json").write_text(
+                json.dumps({"behavior": saved_behavior}), encoding="utf-8"
+            )
+            # Non-directory suite entry (ENOTDIR on POSIX) and directory taxonomy (EISDIR).
+            (artifacts_root / "notes.txt").write_text("not a suite dir", encoding="utf-8")
+            (artifacts_root / "dir-taxonomy" / "taxonomy.json").mkdir(parents=True)
+
+            env = {**os.environ, "ARTIFACTS_ROOT": str(artifacts_root)}
+            script = textwrap.dedent(
+                f"""\
+                import assert from 'node:assert/strict';
+                const {{ normalizeWizardPayload, WizardValidationError }} =
+                  await import({json.dumps((root / RUN_SPAWN_SRC.name).as_uri())});
+                const payload = (suiteId, name = 'accuracy', overrides = {{}}) => ({{
+                  behavior: {{ mode: 'existing', name, suiteId }},
+                  source: 'new', suiteId: 'new-suite', runId: 'v1', evaluationTarget: 'model',
+                  applicationContext: 'An assistant with reference notes.',
+                  systematize: {{ config: {{ model: 'local/model' }} }},
+                  inferencePipeline: {{
+                    promptEval: true, config: {{ targetModel: 'local/model', judgeModel: 'local/judge' }}
+                  }},
+                  ...overrides
+                }});
+
+                for (const suiteId of ['saved-suite', 'legacy-suite']) {{
+                  assert.deepEqual(normalizeWizardPayload(payload(suiteId)).configObject.behavior,
+                    {{ name: 'accuracy', description: {json.dumps(definition)} }});
+                }}
+                for (const [suiteId, requestedName, expectedSlug] of [
+                  ['display-suite', 'answer_accuracy', 'answer_accuracy'],
+                  ['underscore-suite', 'answer_accuracy', 'answer_accuracy'],
+                  ['weapon-suite', 'weapon_safety', 'weapon_safety'],
+                ]) {{
+                  assert.deepEqual(
+                    normalizeWizardPayload(payload(suiteId, requestedName)).configObject.behavior,
+                    {{ name: expectedSlug, description: {json.dumps(definition)} }}
+                  );
+                }}
+                assert.throws(
+                  () => normalizeWizardPayload(payload('display-suite', 'different')),
+                  error => error instanceof WizardValidationError && /saved behavior/i.test(error.message)
+                );
+                for (const suiteId of [
+                  undefined,
+                  'changed-suite',
+                  'blank-suite',
+                  'damaged-suite',
+                  'missing-suite',
+                  '../outside-suite',
+                  'saved-suite/nested',
+                  'notes.txt',
+                  'dir-taxonomy',
+                ]) {{
+                  assert.throws(
+                    () => normalizeWizardPayload(payload(suiteId)),
+                    error => error instanceof WizardValidationError && /saved behavior/i.test(error.message)
+                  );
+                }}
+
+                const existingRerun = normalizeWizardPayload(
+                  payload('missing-suite', 'accuracy', {{
+                    source: 'existing',
+                    existingSuiteId: 'missing-suite',
+                    suiteId: 'missing-suite',
+                  }})
+                );
+                assert.equal(existingRerun.suite, 'missing-suite');
+                assert.equal(existingRerun.configObject.behavior.name, 'accuracy');
+                assert.match(existingRerun.configObject.behavior.description, /Imported from a previously-defined suite/);
+                """
+            )
+            result = subprocess.run(
+                ["node", *node_ts_args(), "--input-type=module"],
+                input=script,
+                text=True,
+                capture_output=True,
+                cwd=root,
+                env=env,
+                check=False,
+                timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, msg=f"{result.stdout}\n{result.stderr}")
+
+    def test_saved_behavior_catalog_and_suite_config_share_eligibility(self) -> None:
+        """Skip blank/invalid suites in GET /api/behaviors and expose suite-local taxonomy on config."""
+        with TemporaryDirectory(dir=ROOT / "viewer") as tmp_dir:
+            root = Path(tmp_dir)
+            for source in (ARTIFACTS_SRC, CONFIG_SRC):
+                (root / source.name).write_text(
+                    source.read_text(encoding="utf-8").replace("./config.js", "./config.ts"),
+                    encoding="utf-8",
+                )
+            json_shim = (
+                "const json = (data: unknown, init?: ResponseInit) => "
+                "new Response(JSON.stringify(data), { ...init, headers: { 'content-type': 'application/json' } });"
+            )
+            (root / "behaviors-route.ts").write_text(
+                BEHAVIORS_ROUTE_SRC.read_text(encoding="utf-8")
+                .replace("import { json } from '@sveltejs/kit';", json_shim)
+                .replace("$lib/server/config.js", "./config.ts")
+                .replace("$lib/server/artifacts.js", "./artifacts.ts")
+                .replace(
+                    "import type { RequestHandler } from './$types.js';",
+                    "type RequestHandler = () => Promise<Response>;",
+                ),
+                encoding="utf-8",
+            )
+            (root / "suite-config-route.ts").write_text(
+                SUITE_CONFIG_ROUTE_SRC.read_text(encoding="utf-8")
+                .replace("import { json } from '@sveltejs/kit';", json_shim)
+                .replace("$lib/server/artifacts.js", "./artifacts.ts")
+                .replace(
+                    "import type { RequestHandler } from './$types.js';",
+                    "type RequestHandler = (event: { params: Record<string, string> }) => Promise<Response>;",
+                ),
+                encoding="utf-8",
+            )
+
+            artifacts_root = root / "results"
+            valid_def = "Check groundedness.\nCite only retrieved notes.\n"
+            alt_def = "Secondary definition for same behavior slug.\n"
+            for suite_id, taxonomy in (
+                ("a-blank-suite", json.dumps({"behavior": {"name": "Answer Accuracy", "definition": "   "}})),
+                ("a-damaged-suite", "{"),
+                ("m-valid-suite", json.dumps({"behavior": {"name": "Answer Accuracy", "definition": valid_def}})),
+                ("z-duplicate-slug-suite", json.dumps({"behavior": {"name": "answer_accuracy", "definition": alt_def}})),
+                ("z-legacy-suite", json.dumps({"risk": {"name": "weapon safety", "definition": "Refuse weapon help."}})),
+            ):
+                suite_dir = artifacts_root / suite_id
+                suite_dir.mkdir(parents=True)
+                (suite_dir / "taxonomy.json").write_text(taxonomy, encoding="utf-8")
+            (artifacts_root / "a-notes.txt").write_text("not a suite", encoding="utf-8")
+            (artifacts_root / "a-dir-taxonomy" / "taxonomy.json").mkdir(parents=True)
+
+            run_dir = artifacts_root / "z-duplicate-slug-suite" / "v1"
+            run_dir.mkdir(parents=True)
+            (run_dir / "eval_config.yaml").write_text(
+                "behavior:\n  name: answer_accuracy\ncontext: Support bot.\n",
+                encoding="utf-8",
+            )
+
+            env = {**os.environ, "ARTIFACTS_ROOT": str(artifacts_root)}
+            script = textwrap.dedent(
+                f"""\
+                import assert from 'node:assert/strict';
+                const {{ readSavedBehavior }} =
+                  await import({json.dumps((root / 'artifacts.ts').as_uri())});
+                const {{ GET: getBehaviors }} =
+                  await import({json.dumps((root / 'behaviors-route.ts').as_uri())});
+                const {{ GET: getSuiteConfig }} =
+                  await import({json.dumps((root / 'suite-config-route.ts').as_uri())});
+
+                assert.equal(readSavedBehavior('a-blank-suite'), null);
+                assert.equal(readSavedBehavior('a-damaged-suite'), null);
+                assert.equal(readSavedBehavior('a-notes.txt'), null);
+                assert.equal(readSavedBehavior('a-dir-taxonomy'), null);
+                assert.equal(readSavedBehavior('../outside'), null);
+                assert.deepEqual(readSavedBehavior('m-valid-suite'), {{
+                  name: 'Answer Accuracy',
+                  definition: {json.dumps(valid_def)},
+                }});
+
+                const catalog = await (await getBehaviors()).json();
+                assert.equal(catalog.length, 2);
+                const accuracyEntry = catalog.find(item => item.suiteId === 'm-valid-suite' || item.suiteId === 'z-duplicate-slug-suite');
+                assert.ok(accuracyEntry, 'valid sibling suite should not be shadowed by blank-definition suite');
+                assert.notEqual(accuracyEntry.suiteId, 'a-blank-suite');
+                assert.ok(accuracyEntry.definition.trim().length > 0);
+                assert.ok(catalog.some(item => item.suiteId === 'z-legacy-suite' && item.name === 'weapon safety'));
+
+                const dupCfg = await (await getSuiteConfig({{ params: {{ suite_id: 'z-duplicate-slug-suite' }} }})).json();
+                assert.equal(dupCfg.taxonomyBehaviorName, 'answer_accuracy');
+                assert.equal(dupCfg.behaviorDefinition, {json.dumps(alt_def)});
+
+                const blankCfg = await (await getSuiteConfig({{ params: {{ suite_id: 'a-blank-suite' }} }})).json();
+                assert.equal(blankCfg.taxonomyBehaviorName, null);
+                assert.equal(blankCfg.behaviorDefinition, '');
+                """
+            )
+            result = subprocess.run(
+                ["node", *node_ts_args(), "--input-type=module"],
+                input=script,
+                text=True,
+                capture_output=True,
+                cwd=root,
+                env=env,
+                check=False,
+                timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, msg=f"{result.stdout}\n{result.stderr}")
+
     def test_custom_roots_match_estimation_submission_and_execution(self) -> None:
         for relative_root in (False, True):
             with self.subTest(relative_root=relative_root), TemporaryDirectory(

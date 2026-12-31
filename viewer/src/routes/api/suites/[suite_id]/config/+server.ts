@@ -16,7 +16,12 @@ import { json } from '@sveltejs/kit';
 import fs from 'node:fs';
 import path from 'node:path';
 import { parse as parseYaml } from 'yaml';
-import { isSafeArtifactId, suiteDirPath, SUITE_TEST_SET_FILE } from '$lib/server/artifacts.js';
+import {
+	isSafeArtifactId,
+	readSavedBehavior,
+	suiteDirPath,
+	SUITE_TEST_SET_FILE
+} from '$lib/server/artifacts.js';
 import type { RequestHandler } from './$types.js';
 
 const RUN_CONFIG_FILES = ['eval_config.yaml', 'config.yaml'];
@@ -156,10 +161,13 @@ export const GET: RequestHandler = async ({ params }) => {
 	const existingRunIds = listRunIds(suiteDir);
 	const suggestedRunId = nextRunId(existingRunIds);
 	const testExampleCount = countTestExamples(suiteDir);
+	const savedBehavior = readSavedBehavior(suiteId);
 
 	const empty = {
 		suiteId,
-		behaviorName: null as string | null,
+		behaviorName: savedBehavior?.name ?? (null as string | null),
+		taxonomyBehaviorName: savedBehavior?.name ?? (null as string | null),
+		behaviorDefinition: savedBehavior?.definition ?? '',
 		context: '',
 		systemPrompt: '',
 		evaluationTarget: 'model' as 'model' | 'agent',
@@ -181,7 +189,7 @@ export const GET: RequestHandler = async ({ params }) => {
 		return json(empty);
 	}
 
-	const behaviorName = asString(asRecord(config.behavior).name) || null;
+	const behaviorName = asString(asRecord(config.behavior).name) || savedBehavior?.name || null;
 	const context = asString(config.context);
 	const pipeline = asRecord(config.pipeline);
 	const target = asRecord(asRecord(pipeline.inference).target);
@@ -202,6 +210,8 @@ export const GET: RequestHandler = async ({ params }) => {
 	return json({
 		suiteId,
 		behaviorName,
+		taxonomyBehaviorName: savedBehavior?.name ?? null,
+		behaviorDefinition: savedBehavior?.definition ?? '',
 		context,
 		systemPrompt,
 		evaluationTarget,
