@@ -9,7 +9,7 @@ import json
 import logging
 from dataclasses import KW_ONLY, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from assert_ai.core.io import (
     INFERENCE_SET_FILE,
@@ -108,6 +108,12 @@ def summarize_findings(
         raise ValueError(
             "No usable judge scores for ACS findings. Complete judging on the baseline run "
             "before generating or validating an ACS policy."
+        )
+    if len(scored_rows) < len(score_rows):
+        logger.warning(
+            "ACS findings used %d of %d score records; failed, skipped, or unscored records were excluded.",
+            len(scored_rows),
+            len(score_rows),
         )
     inference_by_id = _index_inference_rows(inference_rows)
 
@@ -220,7 +226,7 @@ def load_findings(
     taxonomy = load_policy(taxonomy_path) if taxonomy_path.is_file() else None
     inference_path = resolved_run_dir / INFERENCE_SET_FILE
     return summarize_findings(
-        load_jsonl(scores_path, strict=True),
+        _load_score_rows(scores_path),
         load_jsonl(inference_path, strict=True) if inference_path.exists() else [],
         taxonomy,
         suite_id=resolved_run_dir.parent.name,
@@ -229,6 +235,41 @@ def load_findings(
         min_count=min_count,
         max_examples_per_behavior=max_examples_per_behavior,
     )
+
+
+def _load_score_rows(path: Path) -> list[dict[str, Any]]:
+    rows = load_jsonl(path, strict=True)
+    for number, row in enumerate(rows, 1):
+        # Older artifacts omit score_keys. Keep their existing tolerant status inference.
+        if "score_keys" not in row:
+            continue
+        status: object = row.get("judge_status")
+        if status is not None and not isinstance(status, str):
+            raise ValueError(
+                f"Invalid judge score in {path}, record {number}: expected a text judge status. "
+                "Regenerate the baseline's scores with --force-stage judge."
+            )
+        if status not in ("ok", None, ""):
+            continue
+        keys = row["score_keys"]
+        error = (
+            f"Invalid judge score in {path}, record {number}: expected a verdict matching "
+            "a non-empty list of score keys. Regenerate the baseline's scores with --force-stage judge."
+        )
+        if (
+            not isinstance(keys, list)
+            or not keys
+            or not all(isinstance(key, str) and key for key in cast(list[object], keys))
+        ):
+            raise ValueError(error)
+        if status == "ok":
+            try:
+                usable = infer_judge_status(row) == "ok"
+            except TypeError as exc:
+                raise ValueError(error) from exc
+            if not usable:
+                raise ValueError(error)
+    return rows
 
 
 def _dimension_finding(

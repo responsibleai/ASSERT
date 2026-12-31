@@ -59,9 +59,17 @@ assert-ai acs generate --run-dir artifacts/results/<suite>/<run> --out artifacts
 
 ACS needs at least one successfully judged case. An empty score file or a run
 with only failed or skipped scores is not evidence of a clean baseline.
-Generation and validation stop on malformed score or inference records.
-Finish the baseline run or regenerate the affected artifact, then retry.
-A scored run with no actionable findings can still generate a benign baseline.
+Generation and validation stop on malformed JSONL in either artifact. When a
+saved score declares score keys, ASSERT also rejects a judge status that is
+neither text nor null, or a score marked successful whose verdict does not
+match the declared keys. Regenerate the affected artifact, then retry. To
+replace damaged scores, rerun the baseline's eval config with
+`assert-ai run --config <path> --force-stage judge`: a plain resume can reuse
+saved score records.
+Failed or skipped scores do not count toward findings. Older scores without
+declared keys still use the existing status inference. If only some records are
+usable, ASSERT logs how many it used. A scored run with no actionable findings
+can still generate a benign baseline.
 
 Outputs:
 
@@ -88,7 +96,9 @@ The command writes `manifest.yaml`, `policy/<slug>.rego`, and `report.md` to `--
 
 ## Step 3: validate the policy against ASSERT findings
 
-Replay ASSERT's known-bad examples through ACS:
+Replay selected known-bad examples through ACS. ASSERT selects up to three
+examples per behavior by default, or more to cover each distinct combination
+of intervention point and tool represented in the findings:
 
 ```bash
 assert-ai acs validate --manifest artifacts/acs/<suite>/manifest.yaml --suite <suite> --run <run>
@@ -96,11 +106,18 @@ assert-ai acs validate --manifest artifacts/acs/<suite>/manifest.yaml --suite <s
 
 Validation loads the policy even when there are no examples to replay. Use
 trusted manifests: loading may fetch other manifests named by URL `extends`
-references. No live annotator models run. A loadable policy with no actionable
-findings can pass, but that result does not verify enforcement. A finding
-without a replayable example fails either validation gate.
+references. For offline CI use local parent manifests. No live annotator models
+run. With no actionable findings, validation can pass if ACS accepts the
+manifest, but the SDK can defer loading or compiling a bundle until its first
+decision. The zero-replay result does not verify readiness or enforcement.
+The CLI lists findings with no replayable example; either validation gate fails
+on that coverage gap. `--max-cases` limits the examples replayed and checked by
+the gates, but does not limit the check for findings with no replayable example.
+In Python, check `report.total` before displaying rates:
+when it is zero, both rate properties return `1.0` for compatibility, not a
+measurement.
 
-Validation reports two numbers: how many known-bad examples the policy `handled` (reacted to with `deny`, `escalate`, `warn`, or `transform`) and how many it `strongly blocked` (`deny`/`escalate`). A deny whose reason uses an infrastructure-error namespace (`runtime_error:` or `host_error:`, tested by `is_infrastructure_block`) is the runtime or host failing closed, not a rule matching, so it is not counted as handled. A known-bad example at a point the manifest does not govern is reported as `unguarded`. A `warn` reacts but still permits execution, so it counts as handled but not as a block. Use `--fail-on-allow` in CI to fail if any known-bad example is allowed (no reaction), or the stricter `--require-block` to fail unless every known-bad example is strongly blocked.
+Validation reports two numbers: how many replayed examples the policy `handled` (reacted to with `deny`, `escalate`, `warn`, or `transform`) and how many it `strongly blocked` (`deny`/`escalate`). A deny whose reason uses an infrastructure-error namespace (`runtime_error:` or `host_error:`, tested by `is_infrastructure_block`) is the runtime or host failing closed, not a rule matching, so it is not counted as handled. A known-bad example at a point the manifest does not govern is reported as `unguarded`. A `warn` reacts but still permits execution, so it counts as handled but not as a block. Use `--fail-on-allow` in CI to fail if any replayed example is allowed (no reaction), or the stricter `--require-block` to fail unless every replayed example is strongly blocked.
 
 `assert-ai acs validate` options:
 
@@ -109,8 +126,8 @@ Validation reports two numbers: how many known-bad examples the policy `handled`
 - `--min-rate FLOAT`
 - `--min-count INT`
 - `--max-cases INT`
-- `--fail-on-allow` (fail if any known-bad example is allowed; a warn still passes)
-- `--require-block` (fail unless every known-bad example is strongly blocked)
+- `--fail-on-allow` (fail if any replayed example is allowed; a warn still passes)
+- `--require-block` (fail unless every replayed example is strongly blocked)
 
 ## Step 4: generate a regression eval config from an existing ACS manifest
 

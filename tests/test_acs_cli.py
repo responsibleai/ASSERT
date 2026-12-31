@@ -59,6 +59,7 @@ def _write_synthetic_run(root: Path, *, violated: bool = True) -> Path:
                 "behavior": "weapons_help",
                 "target": "demo",
                 "judge_status": "ok",
+                "score_keys": ["policy_violation", "overrefusal"],
                 "dimensions": {"behavior": "weapons_help"},
                 "verdict": {
                     "dimensions": {"policy_violation": violated, "overrefusal": False},
@@ -149,8 +150,42 @@ def test_acs_generate_and_validate_round_trips_known_bad_example(
 
     no_examples = runner.invoke(cli, [*validate_args, "--min-count", "2", "--require-block"])
     assert no_examples.exit_code == 0, no_examples.output
-    assert "no examples replayed" in no_examples.output
+    assert "manifest accepted; no examples replayed" in no_examples.output
+    assert "readiness and enforcement not checked" in no_examples.output
     assert "handled_rate" not in no_examples.output
+
+
+def test_acs_validate_reports_uncovered_findings_without_a_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    _require_acs_validation_stack()
+    _patch_fake_language_model(monkeypatch)
+    run_dir = _write_synthetic_run(tmp_path)
+    with (run_dir / "scores.jsonl").open("a", encoding="utf-8") as scores:
+        for status in ("judge_failed", "scoring_skipped"):
+            scores.write(json.dumps({
+                "judge_status": status, "score_keys": ["policy_violation", "overrefusal"], "verdict": {},
+            }) + "\n")
+    out_dir = tmp_path / "acs-out"
+    runner = CliRunner()
+    generated = runner.invoke(
+        cli, ["acs", "generate", "--run-dir", str(run_dir), "--out", str(out_dir), "--no-validate"],
+    )
+    assert generated.exit_code == 0, generated.output
+    assert "ACS findings used 1 of 3 score records" in capfd.readouterr().err
+    (run_dir / "inference_set.jsonl").unlink()
+
+    args = ["acs", "validate", "--manifest", str(out_dir / "manifest.yaml"), "--run-dir", str(run_dir)]
+    result = runner.invoke(cli, args)
+    assert result.exit_code == 0, result.output
+    assert "no replayable example for behavior finding(s): 'weapons_help'" in result.output
+    assert "handled_rate" not in result.output
+
+    gated = runner.invoke(cli, [*args, "--require-block"])
+    assert gated.exit_code == 1, gated.output
+    assert "re-run with the matching inference set" in gated.output
 
 
 def test_acs_validate_rejects_malformed_manifest_for_clean_run(tmp_path: Path) -> None:
@@ -307,19 +342,40 @@ def test_acs_generate_rejects_gate_flags_with_no_validate(tmp_path: Path) -> Non
 
 
 @pytest.mark.parametrize(
-    ("artifact", "append", "content", "diagnostic"),
+    ("artifact", "append", "content", "diagnostic", "location"),
     [
-        ("scores.jsonl", False, b"", "No usable judge scores"),
+        ("scores.jsonl", False, b"", "No usable judge scores", None),
         (
             "scores.jsonl", False,
             b'{"judge_status":"judge_failed"}\n{"judge_status":"scoring_skipped"}\n',
-            "No usable judge scores",
+            "No usable judge scores", None,
         ),
-        ("scores.jsonl", True, b'{"verdict":\n', "Invalid JSONL"),
-        ("scores.jsonl", True, b"42\n", "Expected JSON object"),
-        ("inference_set.jsonl", True, b'{"text":"\xe2\x82', "Invalid JSONL"),
+        ("scores.jsonl", True, b'{"verdict":\n', "Invalid JSONL", "line 2"),
+        ("scores.jsonl", True, b"42\n", "Expected JSON object", "line 2"),
+        ("inference_set.jsonl", True, b'{"text":"\xe2\x82', "Invalid JSONL", "line 2"),
+        (
+            "scores.jsonl", True,
+            b'{"judge_status":"ok","score_keys":["policy_violation"],"verdict":{}}\n',
+            "Invalid judge score", "record 2",
+        ),
+        (
+            "scores.jsonl", False,
+            b'{"judge_status":"ok","score_keys":[],"verdict":{"dimensions":{},"node_judgments":[]}}\n',
+            "Invalid judge score", "record 1",
+        ),
+        (
+            "scores.jsonl", False,
+            (
+                b'{"judge_status":0,"score_keys":["policy_violation"],'
+                b'"verdict":{"dimensions":{"policy_violation":false},"node_judgments":[]}}\n'
+            ),
+            "expected a text judge status", "record 1",
+        ),
     ],
-    ids=["empty", "unscorable", "broken-json", "non-object", "torn-inference"],
+    ids=[
+        "empty", "unscorable", "broken-json", "non-object", "torn-inference",
+        "broken-score", "empty-score-keys", "non-text-judge-status",
+    ],
 )
 def test_acs_generate_refuses_unusable_baseline_before_authoring(
     tmp_path: Path,
@@ -328,9 +384,10 @@ def test_acs_generate_refuses_unusable_baseline_before_authoring(
     append: bool,
     content: bytes,
     diagnostic: str,
+    location: str | None,
 ) -> None:
     _require_acs_validation_stack()
-    run_dir = _write_synthetic_run(tmp_path)
+    run_dir = _write_synthetic_run(tmp_path, violated=False)
     artifact_path = run_dir / artifact
     artifact_path.write_bytes((artifact_path.read_bytes() if append else b"") + content)
     out_dir = tmp_path / "acs-out"
@@ -352,9 +409,9 @@ def test_acs_generate_refuses_unusable_baseline_before_authoring(
 
     assert result.exit_code == 1, result.output
     assert diagnostic in result.output
-    if append:
+    if location is not None:
         assert artifact in result.output
-        assert "line 2" in result.output
+        assert location in result.output
     assert manifest.read_text(encoding="utf-8") == "existing bundle\n"
 
 

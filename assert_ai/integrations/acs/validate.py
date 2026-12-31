@@ -162,10 +162,12 @@ class ValidationReport:
 
     @property
     def handled_rate(self) -> float:
+        """Fraction handled; at zero cases, 1.0 is a placeholder, not a measurement."""
         return self.handled / self.total if self.total else 1.0
 
     @property
     def strong_block_rate(self) -> float:
+        """Fraction strongly blocked; at zero cases, 1.0 is a placeholder, not a measurement."""
         return self.strong_blocked / self.total if self.total else 1.0
 
 
