@@ -30,6 +30,8 @@ Next, set up your evaluation pipeline: including the systematization + test set 
 
 Finally, review your evaluation configuration, and submit the run. You'll be redirected to a monitoring page to keep track of your run status and when the pipeline is done running.
 
+If the runner exits before the pipeline reports its status while the viewer is still running, the monitor shows the run as failed. Check `runner.log` in the run folder for details.
+
 ![Create new run step 3](../../assets/create-new-run-3.png)
 
 ## Evaluation suite overview tabs

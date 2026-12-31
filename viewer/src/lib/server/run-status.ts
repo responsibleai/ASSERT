@@ -1,7 +1,17 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-import { listSubdirectories, readJsonFile, isSafeArtifactId, runDirPath, RUN_MANIFEST_FILE } from './artifacts.js';
+import path from 'node:path';
+import {
+	ArtifactParseError,
+	RUN_MANIFEST_FILE,
+	RUN_STARTUP_FAILURE_FILE,
+	isMissingError,
+	isSafeArtifactId,
+	listSubdirectories,
+	readJsonFile,
+	runDirPath
+} from './artifacts.js';
 import { ARTIFACTS_ROOT } from './config.js';
 import type { Manifest } from '$lib/types.js';
 
@@ -25,6 +35,8 @@ export interface PersistedRunState {
 export interface RunStatusPayload extends PersistedRunState {
 	suiteId: string;
 	runId: string;
+	startupFailed?: true;
+	signal?: string | null;
 }
 
 function toUiStageStatus(status: unknown): UiStageStatus {
@@ -93,10 +105,45 @@ export function loadPersistedRunState(suiteId: string, runId: string): Persisted
 	return buildPersistedRunState(loadManifest(suiteId, runId));
 }
 
+function loadStartupFailure(suiteId: string, runId: string): RunStatusPayload | null {
+	const failurePath = path.join(runDirPath(suiteId, runId), RUN_STARTUP_FAILURE_FILE);
+	let receipt: unknown;
+	try {
+		receipt = readJsonFile<unknown>(failurePath);
+	} catch (error) {
+		if (isMissingError(error)) return null;
+		throw error;
+	}
+	if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt) || !('exitCode' in receipt)) {
+		throw new ArtifactParseError(failurePath, 'json', `Invalid startup failure data in ${failurePath}`);
+	}
+	const record = receipt as Record<string, unknown>;
+	const exitCode = record.exitCode;
+	if (exitCode !== null && (typeof exitCode !== 'number' || !Number.isSafeInteger(exitCode))) {
+		throw new ArtifactParseError(failurePath, 'json', `Invalid startup failure data in ${failurePath}`);
+	}
+	const signal = record.signal;
+	if (signal !== undefined && signal !== null && (typeof signal !== 'string' || signal.trim().length === 0)) {
+		throw new ArtifactParseError(failurePath, 'json', `Invalid startup failure data in ${failurePath}`);
+	}
+	return {
+		suiteId,
+		runId,
+		status: 'failed',
+		startupFailed: true,
+		currentStage: null,
+		stages: {},
+		exitCode,
+		...(signal !== undefined ? { signal } : {}),
+		startedAt: null,
+		heartbeatAt: null
+	};
+}
+
 export function loadRunStatusPayload(suiteId: string, runId: string): RunStatusPayload | null {
+	if (!isSafeArtifactId(suiteId) || !isSafeArtifactId(runId)) return null;
 	const persisted = loadPersistedRunState(suiteId, runId);
-	if (!persisted) return null;
-	return { suiteId, runId, ...persisted };
+	return persisted ? { suiteId, runId, ...persisted } : loadStartupFailure(suiteId, runId);
 }
 
 export function getActiveRuns(): RunStatusPayload[] {
@@ -104,9 +151,8 @@ export function getActiveRuns(): RunStatusPayload[] {
 
 	for (const suiteId of listSubdirectories(ARTIFACTS_ROOT)) {
 		for (const runId of listSubdirectories(`${ARTIFACTS_ROOT}/${suiteId}`)) {
-			const statusPayload = loadRunStatusPayload(suiteId, runId);
-			if (!statusPayload || statusPayload.status !== 'running') continue;
-			runs.push(statusPayload);
+			const persisted = loadPersistedRunState(suiteId, runId);
+			if (persisted?.status === 'running') runs.push({ suiteId, runId, ...persisted });
 		}
 	}
 
