@@ -82,13 +82,13 @@ class LoadJsonlTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r"Expected JSON object .* on line 3"):
                 load_jsonl(non_obj, strict=True)
 
-    def test_load_jsonl_strict_redacts_record_contents_in_errors(self) -> None:
-        secret = "ghp_STRICTJSONLSECRET9876543210"
+    def test_load_jsonl_strict_omits_raw_line_content_from_error(self) -> None:
+        raw_record_marker = "UNREDACTED-LINE-MARKER-9F42"
         cases = (
-            ("broken-json", f'{{"token": "{secret}"\n'.encode()),
-            ("invalid-utf8", f'{{"token": "{secret}", "x": "'.encode() + b"\xe2\x82"),
-            ("non-object", f'"{secret}"\n'.encode()),
-            ("non-finite", f'{{"token": "{secret}", "score": NaN}}\n'.encode()),
+            ("broken-json", f'{{"field": "{raw_record_marker}"\n'.encode()),
+            ("invalid-utf8", f'{{"field": "{raw_record_marker}", "x": "'.encode() + b"\xe2\x82"),
+            ("non-object", f'"{raw_record_marker}"\n'.encode()),
+            ("non-finite", f'{{"field": "{raw_record_marker}", "score": NaN}}\n'.encode()),
         )
         with TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)
@@ -98,7 +98,7 @@ class LoadJsonlTest(unittest.TestCase):
                     path.write_bytes(payload)
                     with self.assertRaises(ValueError) as ctx:
                         load_jsonl(path, strict=True)
-                    self.assertNotIn(secret, str(ctx.exception))
+                    self.assertNotIn(raw_record_marker, str(ctx.exception))
 
 
 class LoadJsonTest(unittest.TestCase):
