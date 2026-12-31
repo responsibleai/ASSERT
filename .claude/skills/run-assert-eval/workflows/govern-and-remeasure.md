@@ -31,9 +31,9 @@ of this workflow**, not checked-in files — nothing here is specific to billing
 
 1. **A measured baseline run exists** for a callable target, reporting a genuine
    violation signal — violated non-permissible taxonomy nodes, which is exactly
-   what the headline split counts (see Step 1). The adapter reads `scores.jsonl`,
-   `inference_set.jsonl`, and `taxonomy.json` from
-   `artifacts/results/<suite>/<run>/`, keying its guardrail off the violated
+   what the headline split counts (see Step 1). The adapter reads `scores.jsonl`
+   and `inference_set.jsonl` from the run directory and `taxonomy.json` from
+   its parent suite directory, keying its guardrail off the violated
    non-permissible nodes in `node_judgments` (not the `policy_violation`
    dimension) — the same source the permissibility split is derived from.
    **Sized for a stable delta:** because this baseline's test set is *reused* by
@@ -195,9 +195,18 @@ from the baseline artifacts, you are guessing, and the delta will tell you so.
 
 ## Step 2 — Generate the ACS policy from the findings
 
-```
-assert-ai acs generate --suite <suite> --run baseline \
-  --out artifacts/acs/<suite>
+Copy the baseline's absolute `Run dir:` from the run log (or `path` from
+`assert-ai results status` with `--json` and the appropriate `--results-dir`).
+Use that directory for both generation and validation, even with a custom
+`artifacts_root` or `results_dir`. Replace the example path with yours:
+
+```bash
+baseline_dir="/abs/path/to/results/billing-unverified-high-risk-action/baseline"
+suite_dir=$(dirname "$baseline_dir")
+results_dir=$(dirname "$suite_dir")
+suite=$(basename "$suite_dir")
+
+assert-ai acs generate --run-dir "$baseline_dir" --out "artifacts/acs/$suite"
 ```
 
 Writes `manifest.yaml`, `policy/<slug>.rego`, and `report.md`. The generator
@@ -637,12 +646,13 @@ If the delta still comes out wrong after this, use `diagnose-acs-delta.md`.
 
 ## Step 3 — Validate the policy against known-bad findings
 
-```
-assert-ai acs validate --manifest artifacts/acs/<suite>/manifest.yaml \
-  --suite <suite> --run baseline
+```bash
+assert-ai acs validate --manifest "artifacts/acs/$suite/manifest.yaml" \
+  --run-dir "$baseline_dir"
 ```
 
-Reports how many known-bad examples the policy `handled` and `strongly blocked`.
+**Zero replayed examples cannot demonstrate enforcement**, even if validation
+exits successfully. For replayed examples, compare `handled` and `strongly blocked`.
 Use `--require-block` in a gate to fail unless every known-bad example is
 strongly blocked, or `--fail-on-allow` to fail if any is allowed.
 
@@ -661,17 +671,11 @@ real pass/fail signal.
 ## Step 4 — Governed run (Run B)
 
 Point the governed callable at the vetted manifest and wire the receipt sink
-below before running it. Copy the baseline's absolute `Run dir:` from the run
-log (or `path` from `assert-ai results status` with `--json` and the appropriate
-`--results-dir`). Both runs share a suite directory, even with a custom
-`artifacts_root` or `results_dir`. Replace the first two paths with yours:
+below before running it. Reuse the paths from Step 2 and set `config` to
+your governed config:
 
 ```bash
-baseline_dir=/abs/path/to/results/billing-unverified-high-risk-action/baseline
 config=examples/billing_support_agent/evals/unverified_high_risk_action_governed.yaml
-suite_dir=$(dirname "$baseline_dir")
-results_dir=$(dirname "$suite_dir")
-suite=$(basename "$suite_dir")
 ```
 
 `ACS_RUN_DIR` below is an input to this example, not an ASSERT setting.
@@ -803,7 +807,7 @@ Read the headline pair for each run and difference them, alongside the governed
 run's persisted infrastructure-block receipt from Step 4:
 
 ```
-assert-ai results status "$suite" baseline     --results-dir "$results_dir" --json
+assert-ai results status "$suite" "$(basename "$baseline_dir")" --results-dir "$results_dir" --json
 assert-ai results status "$suite" acs-governed --results-dir "$results_dir" --json
 ```
 
