@@ -525,7 +525,7 @@ def test_report_distinguishes_warn_handled_from_strong_block(tmp_path: Path) -> 
     assert report.failed == 0
 
 
-def test_validation_flags_coverage_gap_when_finding_has_no_examples() -> None:
+def test_validation_flags_coverage_gap_when_finding_has_no_examples(tmp_path: Path) -> None:
     # A real behavior finding with no replayable example (e.g. no inference
     # evidence) must NOT pass validation vacuously: total=0 here previously made
     # ok/fully_blocked trivially true, so a strict gate would pass without
@@ -542,7 +542,8 @@ def test_validation_flags_coverage_gap_when_finding_has_no_examples() -> None:
         failing_examples=(),  # finding exists, but nothing to replay
         min_rate=0.0, min_count=1,
     )
-    report = validate_policy(Path("pyproject.toml"), summary)
+    manifest = _generate_manifest(tmp_path, _benign_summary(), _baseline_plan())
+    report = validate_policy(manifest, summary)
 
     assert report.total == 0
     assert "Bad" in report.uncovered_behaviors
@@ -550,13 +551,14 @@ def test_validation_flags_coverage_gap_when_finding_has_no_examples() -> None:
     assert report.fully_blocked is False
 
 
-def test_validation_ok_when_no_findings_at_all() -> None:
+def test_validation_ok_when_no_findings_at_all(tmp_path: Path) -> None:
     # A run with no actionable findings legitimately validates vacuously.
     summary = FindingsSummary(
         suite_id="s", run_id="r", behavior_name="root", target="agent",
         overall=(), behaviors=(), failing_examples=(), min_rate=0.0, min_count=1,
     )
-    report = validate_policy(Path("pyproject.toml"), summary)
+    manifest = _generate_manifest(tmp_path, _benign_summary(), _baseline_plan())
+    report = validate_policy(manifest, summary)
     assert report.total == 0
     assert report.uncovered_behaviors == ()
     assert report.ok is True

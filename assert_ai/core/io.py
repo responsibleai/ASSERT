@@ -146,9 +146,11 @@ def slugify(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
 
 
-def load_jsonl(path: Path) -> list[dict[str, Any]]:
-    """Load intact JSONL artifact records, warning about malformed lines."""
+def load_jsonl(path: Path, *, strict: bool = False) -> list[dict[str, Any]]:
+    """Read artifact objects; strict mode rejects missing files and invalid records."""
     if not path.exists():
+        if strict:
+            raise FileNotFoundError(f"JSONL artifact not found: {path}")
         return []
     rows: list[dict[str, Any]] = []
     with path.open("rb") as handle:
@@ -158,10 +160,15 @@ def load_jsonl(path: Path) -> list[dict[str, Any]]:
             try:
                 row = json.loads(line.decode("utf-8"))
             except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                if strict:
+                    reason = exc.msg if isinstance(exc, json.JSONDecodeError) else exc.reason
+                    raise ValueError(f"Invalid JSONL in {path} on line {i}: {reason}") from exc
                 log.warning("%s:%d: %s", path, i, exc)
                 continue
             if isinstance(row, dict):
                 rows.append(row)
+            elif strict:
+                raise ValueError(f"Expected JSON object in {path} on line {i}")
     return rows
 
 

@@ -73,8 +73,8 @@ class _NullAnnotator:
     Without an explicit dispatcher, ACS 0.4 falls back to its bundled LLM
     annotator, which sends raw transcript payloads to ``api.openai.com`` when
     ``OPENAI_API_KEY`` is set or fails closed before deterministic Rego rules
-    can run when no key is set. Returning ``{}`` keeps ``validate_policy``
-    strictly offline while still verifying binding resolution.
+    can run when no key is set. Returning ``{}`` keeps replay from sending
+    payloads to a live annotator while still verifying binding resolution.
     """
 
     def dispatch(
@@ -175,10 +175,11 @@ def validate_policy(
     *,
     max_cases: int | None = None,
 ) -> ValidationReport:
-    """Replay ASSERT's known-bad examples through the policy at ``manifest_path``.
+    """Load the policy at ``manifest_path`` and replay ASSERT's known-bad examples.
 
     Evaluation runs in process (the ACS SDK embeds its Rego engine), so no
-    external policy engine or event loop is required.
+    external policy engine or event loop is required. Loading can resolve
+    manifest ``extends`` references even when there are no examples to replay.
     """
     if max_cases is not None and max_cases < 1:
         # Validating zero sampled cases is never a meaningful gate; reject it rather
@@ -203,23 +204,9 @@ def validate_policy(
         sorted(behavior.name for behavior in findings.behaviors if behavior.name not in replayable_behaviors)
     )
 
-    if not examples:
-        # Nothing to replay: do not activate the policy (the manifest may not even be
-        # parseable for a benign baseline). uncovered_behaviors still flags any
-        # finding that could not be validated.
-        return ValidationReport(
-            manifest_path=resolved,
-            total=0,
-            handled=0,
-            strong_blocked=0,
-            cases=(),
-            uncovered_behaviors=uncovered_behaviors,
-            annotator_dependent=annotator_dependent,
-        )
-
     # Local immutable constructor (not ActivatedPolicy.activate) avoids returning
     # a single-use managed remote handle, and _NullAnnotator prevents ACS 0.4's
-    # bundled LLM annotator from making live network calls during offline replay.
+    # bundled LLM annotator from making live calls during replay.
     policy = ActivatedPolicy(
         str(resolved.resolve()),
         annotator_dispatcher=_NullAnnotator(),

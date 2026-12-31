@@ -340,11 +340,14 @@ def _print_acs_artifacts(artifacts: Any) -> None:
 
 
 def _print_acs_validation_totals(report: Any) -> None:
-    click.echo(
-        f"Validation: handled {report.handled}/{report.total} "
-        f"(reacted, incl. warn); strongly blocked {report.strong_blocked}/{report.total} "
-        f"(deny/escalate); handled_rate {_fmt_percent(report.handled_rate)}"
-    )
+    if report.total:
+        click.echo(
+            f"Validation: handled {report.handled}/{report.total} "
+            f"(reacted, incl. warn); strongly blocked {report.strong_blocked}/{report.total} "
+            f"(deny/escalate); handled_rate {_fmt_percent(report.handled_rate)}"
+        )
+    else:
+        click.echo("Validation: policy loaded; no examples replayed (enforcement not checked).")
     if getattr(report, "annotator_dependent", False):
         click.echo(
             "  Note: this policy conditions on LLM annotators (input.annotations.*), "

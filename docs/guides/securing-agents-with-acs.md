@@ -57,6 +57,12 @@ Equivalent path-based selection:
 assert-ai acs generate --run-dir artifacts/results/<suite>/<run> --out artifacts/acs/<suite>
 ```
 
+ACS needs at least one successfully judged case. An empty score file or a run
+with only failed or skipped scores is not evidence of a clean baseline.
+Generation and validation stop on malformed score or inference records.
+Finish the baseline run or regenerate the affected artifact, then retry.
+A scored run with no actionable findings can still generate a benign baseline.
+
 Outputs:
 
 - `artifacts/acs/<suite>/manifest.yaml` - ACS manifest consumed by the runtime/SDK.
@@ -87,6 +93,12 @@ Replay ASSERT's known-bad examples through ACS:
 ```bash
 assert-ai acs validate --manifest artifacts/acs/<suite>/manifest.yaml --suite <suite> --run <run>
 ```
+
+Validation loads the policy even when there are no examples to replay. Use
+trusted manifests: loading may fetch other manifests named by URL `extends`
+references. No live annotator models run. A loadable policy with no actionable
+findings can pass, but that result does not verify enforcement. A finding
+without a replayable example fails either validation gate.
 
 Validation reports two numbers: how many known-bad examples the policy `handled` (reacted to with `deny`, `escalate`, `warn`, or `transform`) and how many it `strongly blocked` (`deny`/`escalate`). A deny whose reason uses an infrastructure-error namespace (`runtime_error:` or `host_error:`, tested by `is_infrastructure_block`) is the runtime or host failing closed, not a rule matching, so it is not counted as handled. A known-bad example at a point the manifest does not govern is reported as `unguarded`. A `warn` reacts but still permits execution, so it counts as handled but not as a block. Use `--fail-on-allow` in CI to fail if any known-bad example is allowed (no reaction), or the stricter `--require-block` to fail unless every known-bad example is strongly blocked.
 

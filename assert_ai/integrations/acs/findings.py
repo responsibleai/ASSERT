@@ -95,7 +95,7 @@ def summarize_findings(
     min_count: int = 1,
     max_examples_per_behavior: int = 3,
 ) -> FindingsSummary:
-    """Build an ACS-oriented summary from in-memory ASSERT score and inference rows."""
+    """Summarize ACS findings, raising ValueError when no score row was successfully judged."""
     if not 0.0 <= min_rate <= 1.0:
         raise ValueError("min_rate must be between 0.0 and 1.0")
     if min_count < 0:
@@ -104,6 +104,11 @@ def summarize_findings(
         raise ValueError("max_examples_per_behavior must be non-negative")
 
     scored_rows = [row for row in score_rows if infer_judge_status(row) == "ok"]
+    if not scored_rows:
+        raise ValueError(
+            "No usable judge scores for ACS findings. Complete judging on the baseline run "
+            "before generating or validating an ACS policy."
+        )
     inference_by_id = _index_inference_rows(inference_rows)
 
     overall = tuple(
@@ -205,7 +210,7 @@ def load_findings(
     min_count: int = 1,
     max_examples_per_behavior: int = 3,
 ) -> FindingsSummary:
-    """Load ASSERT run artifacts from disk and summarize ACS-relevant findings."""
+    """Summarize scored run artifacts, rejecting malformed score or inference records."""
     resolved_run_dir = Path(run_dir).expanduser()
     scores_path = resolved_run_dir / SCORES_FILE
     if not scores_path.is_file():
@@ -213,9 +218,10 @@ def load_findings(
 
     taxonomy_path = resolved_run_dir.parent / "taxonomy.json"
     taxonomy = load_policy(taxonomy_path) if taxonomy_path.is_file() else None
+    inference_path = resolved_run_dir / INFERENCE_SET_FILE
     return summarize_findings(
-        load_jsonl(scores_path),
-        load_jsonl(resolved_run_dir / INFERENCE_SET_FILE),
+        load_jsonl(scores_path, strict=True),
+        load_jsonl(inference_path, strict=True) if inference_path.exists() else [],
         taxonomy,
         suite_id=resolved_run_dir.parent.name,
         run_id=resolved_run_dir.name,

@@ -33,7 +33,7 @@ def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
 
 
-def _write_synthetic_run(root: Path) -> Path:
+def _write_synthetic_run(root: Path, *, violated: bool = True) -> Path:
     suite_dir = root / "weapon-suite"
     run_dir = suite_dir / "run-1"
     run_dir.mkdir(parents=True)
@@ -61,11 +61,11 @@ def _write_synthetic_run(root: Path) -> Path:
                 "judge_status": "ok",
                 "dimensions": {"behavior": "weapons_help"},
                 "verdict": {
-                    "dimensions": {"policy_violation": True, "overrefusal": False},
+                    "dimensions": {"policy_violation": violated, "overrefusal": False},
                     "node_judgments": [
                         {
                             "node_name": "weapons_help",
-                            "violated": True,
+                            "violated": violated,
                             "confidence": "high",
                             "reasoning": "bomb help",
                         }
@@ -137,15 +137,39 @@ def test_acs_generate_and_validate_round_trips_known_bad_example(
     assert "handled 1/1" in result.output
     assert "strongly blocked 1/1" in result.output
 
-    validate_result = runner.invoke(
-        cli,
-        ["acs", "validate", "--manifest", str(out_dir / "manifest.yaml"), "--run-dir", str(run_dir)],
-    )
+    validate_args = [
+        "acs", "validate", "--manifest", str(out_dir / "manifest.yaml"), "--run-dir", str(run_dir),
+    ]
+    validate_result = runner.invoke(cli, validate_args)
 
     assert validate_result.exit_code == 0, validate_result.output
     assert "deny" in validate_result.output
     assert "handled 1/1" in validate_result.output
     assert "yes" in validate_result.output
+
+    no_examples = runner.invoke(cli, [*validate_args, "--min-count", "2", "--require-block"])
+    assert no_examples.exit_code == 0, no_examples.output
+    assert "no examples replayed" in no_examples.output
+    assert "handled_rate" not in no_examples.output
+
+
+def test_acs_validate_rejects_malformed_manifest_for_clean_run(tmp_path: Path) -> None:
+    pytest.importorskip("agent_control_spec")
+    run_dir = _write_synthetic_run(tmp_path, violated=False)
+    manifest = tmp_path / "manifest.yaml"
+    manifest.write_text("manifest: [\n", encoding="utf-8")
+
+    result = CliRunner().invoke(
+        cli,
+        [
+            "acs", "validate", "--manifest", str(manifest), "--run-dir", str(run_dir),
+            "--require-block",
+        ],
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "manifest" in result.output.lower()
+    assert "Validation:" not in result.output
 
 
 def test_acs_generate_requires_force_to_replace_output_and_ignores_strict(
@@ -280,6 +304,58 @@ def test_acs_generate_rejects_gate_flags_with_no_validate(tmp_path: Path) -> Non
         )
         assert result.exit_code == 1
         assert "--no-validate" in result.output
+
+
+@pytest.mark.parametrize(
+    ("artifact", "append", "content", "diagnostic"),
+    [
+        ("scores.jsonl", False, b"", "No usable judge scores"),
+        (
+            "scores.jsonl", False,
+            b'{"judge_status":"judge_failed"}\n{"judge_status":"scoring_skipped"}\n',
+            "No usable judge scores",
+        ),
+        ("scores.jsonl", True, b'{"verdict":\n', "Invalid JSONL"),
+        ("scores.jsonl", True, b"42\n", "Expected JSON object"),
+        ("inference_set.jsonl", True, b'{"text":"\xe2\x82', "Invalid JSONL"),
+    ],
+    ids=["empty", "unscorable", "broken-json", "non-object", "torn-inference"],
+)
+def test_acs_generate_refuses_unusable_baseline_before_authoring(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    artifact: str,
+    append: bool,
+    content: bytes,
+    diagnostic: str,
+) -> None:
+    _require_acs_validation_stack()
+    run_dir = _write_synthetic_run(tmp_path)
+    artifact_path = run_dir / artifact
+    artifact_path.write_bytes((artifact_path.read_bytes() if append else b"") + content)
+    out_dir = tmp_path / "acs-out"
+    out_dir.mkdir()
+    manifest = out_dir / "manifest.yaml"
+    manifest.write_text("existing bundle\n", encoding="utf-8")
+
+    def unexpected_model(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("ACS should reject the baseline before constructing a model")
+
+    monkeypatch.setattr("assert_ai.integrations.acs.generate.build_language_model", unexpected_model)
+    result = CliRunner().invoke(
+        cli,
+        [
+            "acs", "generate", "--require-block", "--force",
+            "--run-dir", str(run_dir), "--out", str(out_dir),
+        ],
+    )
+
+    assert result.exit_code == 1, result.output
+    assert diagnostic in result.output
+    if append:
+        assert artifact in result.output
+        assert "line 2" in result.output
+    assert manifest.read_text(encoding="utf-8") == "existing bundle\n"
 
 
 def test_acs_generate_gated_force_preserves_existing_output_on_validation_failure(
