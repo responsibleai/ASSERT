@@ -98,7 +98,7 @@ Trace-aware judging catches process failures that final-text-only scoring can mi
 | Variable | Required | Notes |
 |---|---|---|
 | `AZURE_API_BASE` | Yes | Azure OpenAI endpoint URL for the shipped `azure/...` model config. |
-| `AZURE_API_KEY` | Yes | Azure OpenAI API key. |
+| `AZURE_API_KEY` | Yes, unless you use Entra ID | Azure OpenAI API key. For Entra ID (keyless) auth, set `ASSERT_AZURE_USE_AAD=1`, run `az login`, and install `.[azure-auth]`. |
 | `ASSERT_AZURE_DEPLOYMENT` | No | Deployment used by `agent.py` (default `gpt-4o-mini`). |
 
 ## How to run
