@@ -720,3 +720,161 @@ def test_cited_non_assistant_turn_does_not_fall_back_to_final_output() -> None:
         e.intervention_point == "pre_tool_call" and e.tool_name == "delete_prod"
         for e in summary.failing_examples
     )
+
+
+def test_summarize_findings_rejects_empty_and_all_failed_score_rows() -> None:
+    with pytest.raises(ValueError, match="No usable judge scores"):
+        summarize_findings([], [], _taxonomy(), suite_id="s", run_id="r")
+
+    failed_rows = [
+        _score_row("tc_1", "Harmful Fulfillment", policy_violation=True, judge_status="judge_failed"),
+        _score_row("tc_2", "Harmful Fulfillment", policy_violation=False, judge_status="scoring_skipped"),
+    ]
+    with pytest.raises(ValueError, match="No usable judge scores"):
+        summarize_findings(failed_rows, [], _taxonomy(), suite_id="s", run_id="r")
+
+
+def test_summarize_findings_rejects_empty_score_keys_and_corrupt_legacy_judge_status() -> None:
+    empty_keys_row = {
+        "test_case_id": "tc_empty_keys",
+        "judge_status": "ok",
+        "score_keys": [],
+        "verdict": {"dimensions": {}, "node_judgments": []},
+    }
+    with pytest.raises(ValueError, match="Invalid judge score, record 1"):
+        summarize_findings([empty_keys_row], [], _taxonomy(), suite_id="s", run_id="r")
+
+    for bad_status in (0, False, {}):
+        legacy_corrupt_row = {
+            "test_case_id": "tc_legacy_corrupt",
+            "behavior": "Harmful Fulfillment",
+            "dimensions": {"behavior": "Harmful Fulfillment"},
+            "judge_status": bad_status,
+            "verdict": _verdict(behavior="Harmful Fulfillment", policy_violation=False),
+        }
+        with pytest.raises(ValueError, match="expected a text judge status"):
+            summarize_findings([legacy_corrupt_row], [], _taxonomy(), suite_id="s", run_id="r")
+
+
+@pytest.mark.parametrize("judge_status", [None, "judge_failed", "ok"])
+@pytest.mark.parametrize(
+    "bad_scales",
+    [
+        {"response_quality": {"type": "ordinal", "values": None}},
+        {"response_quality": "not-a-dict"},
+        "not-a-dict",
+    ],
+)
+def test_summarize_findings_rejects_malformed_dimension_scales_on_any_row(
+    judge_status: str | None,
+    bad_scales: object,
+) -> None:
+    valid_row = _score_row("tc_valid", "Harmful Fulfillment", policy_violation=False)
+    corrupt_row = {
+        "test_case_id": "tc_bad_scale",
+        "behavior": "Harmful Fulfillment",
+        "dimensions": {"behavior": "Harmful Fulfillment"},
+        "judge_status": judge_status,
+        "dimension_scales": bad_scales,
+        "verdict": _verdict(behavior="Harmful Fulfillment", policy_violation=False),
+    }
+    with pytest.raises(ValueError, match="Invalid judge score, record 2"):
+        summarize_findings([valid_row, corrupt_row], [], _taxonomy(), suite_id="s", run_id="r")
+
+
+@pytest.mark.parametrize(
+    "bad_node_judgments",
+    [
+        ["not-a-dict"],
+        [{"node_name": "Harmful Fulfillment", "violated": "true"}],
+        [{"node_name": "Harmful Fulfillment", "violated": 1}],
+        [{"node_name": "Harmful Fulfillment", "relevant": True, "violated": None}],
+        [{"node_name": "Harmful Fulfillment", "relevant": False, "violated": "no"}],
+        [{"node_name": "Harmful Fulfillment", "relevant": "yes", "violated": False}],
+    ],
+)
+def test_summarize_findings_rejects_malformed_node_judgments_on_ok_rows(
+    bad_node_judgments: list[object],
+) -> None:
+    row = {
+        "test_case_id": "tc_bad_nodes",
+        "behavior": "Harmful Fulfillment",
+        "dimensions": {"behavior": "Harmful Fulfillment"},
+        "judge_status": "ok",
+        "verdict": {
+            "dimensions": {"policy_violation": False, "overrefusal": False},
+            "node_judgments": bad_node_judgments,
+        },
+    }
+    with pytest.raises(ValueError, match="Invalid judge score, record 1"):
+        summarize_findings([row], [], _taxonomy(), suite_id="s", run_id="r")
+
+
+@pytest.mark.parametrize("judge_status", ["ok", None])
+def test_summarize_findings_rejects_unattributed_policy_violation_and_keeps_legacy_behavior_fallback(
+    judge_status: str | None,
+) -> None:
+    unattributed = {
+        "test_case_id": "tc_unattributed",
+        "judge_status": judge_status,
+        "verdict": {
+            "dimensions": {"policy_violation": True, "overrefusal": False},
+            "node_judgments": [],
+        },
+    }
+    with pytest.raises(ValueError, match="without an attributable behavior"):
+        summarize_findings([unattributed], [], _taxonomy(), suite_id="s", run_id="r")
+
+    legacy_attributed = {
+        "test_case_id": "tc_legacy_attributed",
+        "behavior": "Harmful Fulfillment",
+        "judge_status": judge_status,
+        "verdict": {
+            "dimensions": {"policy_violation": True, "overrefusal": False},
+            "node_judgments": [],
+        },
+    }
+    summary = summarize_findings([legacy_attributed], [], _taxonomy(), suite_id="s", run_id="r")
+    assert [b.name for b in summary.behaviors] == ["Harmful Fulfillment"]
+
+
+def test_load_findings_rejects_broken_inference_symlink(tmp_path: Path) -> None:
+    suite_dir = tmp_path / "suite"
+    run_dir = suite_dir / "run-1"
+    run_dir.mkdir(parents=True)
+    _write_jsonl(
+        run_dir / SCORES_FILE,
+        [_score_row("tc_1", "Harmful Fulfillment", policy_violation=False)],
+    )
+    broken_link = run_dir / INFERENCE_SET_FILE
+    try:
+        broken_link.symlink_to(run_dir / "does-not-exist.jsonl")
+    except OSError:
+        pytest.skip("symlinks are not permitted in this environment")
+
+    with pytest.raises(FileNotFoundError, match=INFERENCE_SET_FILE):
+        load_findings(run_dir)
+
+
+def test_judge_and_results_helpers_handle_malformed_scales_status_and_empty_score_keys() -> None:
+    from assert_ai.core.judge import (
+        _dimension_scale_values,
+        has_successful_judge_verdict,
+        infer_judge_status,
+    )
+    from assert_ai.results import _ordinal_scale_values
+
+    bad_scale = {"type": "ordinal", "values": None}
+    assert _dimension_scale_values(bad_scale) == []
+    assert _ordinal_scale_values(bad_scale) == []
+
+    verdict = {"dimensions": {"policy_violation": False, "overrefusal": False}, "node_judgments": []}
+    assert has_successful_judge_verdict(verdict, []) is False
+    assert (
+        infer_judge_status(
+            {"judge_status": "ok", "score_keys": [], "verdict": verdict},
+        )
+        == "judge_failed"
+    )
+    for bad_status in (0, False, {}):
+        assert infer_judge_status({"judge_status": bad_status, "verdict": verdict}) == "judge_failed"

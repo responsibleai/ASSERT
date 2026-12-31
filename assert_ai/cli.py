@@ -340,11 +340,20 @@ def _print_acs_artifacts(artifacts: Any) -> None:
 
 
 def _print_acs_validation_totals(report: Any) -> None:
-    click.echo(
-        f"Validation: handled {report.handled}/{report.total} "
-        f"(reacted, incl. warn); strongly blocked {report.strong_blocked}/{report.total} "
-        f"(deny/escalate); handled_rate {_fmt_percent(report.handled_rate)}"
-    )
+    if report.total:
+        click.echo(
+            f"Validation: handled {report.handled}/{report.total} "
+            f"(reacted, incl. warn); strongly blocked {report.strong_blocked}/{report.total} "
+            f"(deny/escalate); handled_rate {_fmt_percent(report.handled_rate)}"
+        )
+    else:
+        click.echo("Validation: ACS manifest accepted; no examples replayed (readiness and enforcement not checked).")
+    uncovered = getattr(report, "uncovered_behaviors", ())
+    if uncovered:
+        click.echo(
+            "  Warning: no replayable example for behavior finding(s): "
+            f"{', '.join(repr(name) for name in uncovered)}. Re-run with the matching inference set."
+        )
     if getattr(report, "annotator_dependent", False):
         click.echo(
             "  Note: this policy conditions on LLM annotators (input.annotations.*), "
@@ -1778,8 +1787,8 @@ def acs():
     help="Replace an existing generated policy in --out. The previous output is kept as a hidden backup sibling.",
 )
 @click.option("--validate/--no-validate", "run_validation", default=True, show_default=True, help="Validate the generated policy against known-bad findings.")
-@click.option("--fail-on-allow", is_flag=True, help="Exit nonzero if validation allows (does not react to) any known-bad example. A warn still counts as reacting.")
-@click.option("--require-block", is_flag=True, help="Exit nonzero unless every known-bad example is strongly blocked (deny/escalate). A warn is not a block.")
+@click.option("--fail-on-allow", is_flag=True, help="Exit nonzero if any replayed example is allowed (no reaction). A warn still counts as reacting.")
+@click.option("--require-block", is_flag=True, help="Exit nonzero unless every replayed example is strongly blocked (deny/escalate). A warn is not a block.")
 def acs_generate(
     run_dir: Path | None,
     suite: str | None,
@@ -1795,7 +1804,10 @@ def acs_generate(
     fail_on_allow: bool,
     require_block: bool,
 ):
-    """Generate a deployable ACS policy from an ASSERT run's findings."""
+    """Generate a deployable ACS policy from an ASSERT run's findings.
+
+    Both validation gates also fail if any finding has no replayable example.
+    """
     if not run_validation and (fail_on_allow or require_block):
         _error("--fail-on-allow and --require-block require validation (cannot be combined with --no-validate).")
 
@@ -1950,8 +1962,8 @@ def _generate_and_validate_gated_acs(
 @click.option("--min-rate", type=click.FloatRange(min=0.0, max=1.0), default=0.0, show_default=True, help="Minimum violation rate to include.")
 @click.option("--min-count", type=click.IntRange(min=0), default=1, show_default=True, help="Minimum scored cases to include.")
 @click.option("--max-cases", type=click.IntRange(min=1), default=None, help="Maximum known-bad examples to replay.")
-@click.option("--fail-on-allow", is_flag=True, help="Exit nonzero if validation allows (does not react to) any known-bad example. A warn still counts as reacting.")
-@click.option("--require-block", is_flag=True, help="Exit nonzero unless every known-bad example is strongly blocked (deny/escalate). A warn is not a block.")
+@click.option("--fail-on-allow", is_flag=True, help="Exit nonzero if any replayed example is allowed (no reaction). A warn still counts as reacting.")
+@click.option("--require-block", is_flag=True, help="Exit nonzero unless every replayed example is strongly blocked (deny/escalate). A warn is not a block.")
 def acs_validate(
     manifest: Path,
     run_dir: Path | None,
@@ -1963,7 +1975,11 @@ def acs_validate(
     fail_on_allow: bool,
     require_block: bool,
 ):
-    """Validate an ACS manifest against an ASSERT run's known-bad findings."""
+    """Validate an ACS manifest against an ASSERT run's known-bad findings.
+
+    Both validation gates also fail if any finding has no replayable example,
+    even when --max-cases caps the replay.
+    """
     resolved_run_dir = _resolve_acs_run_dir(run_dir, suite, run_id)
     load_findings = _load_acs_symbol("load_findings")
     validate_policy = _load_acs_symbol("validate_policy")
