@@ -187,6 +187,11 @@ def test_acs_validate_reports_uncovered_findings_without_a_gate(
     assert gated.exit_code == 1, gated.output
     assert "re-run with the matching inference set" in gated.output
 
+    fail_on_allow = runner.invoke(cli, [*args, "--fail-on-allow"])
+    assert fail_on_allow.exit_code == 1, fail_on_allow.output
+    assert "no replayable example for behavior finding(s): 'weapons_help'" in fail_on_allow.output
+    assert "re-run with the matching inference set" in fail_on_allow.output
+
 
 def test_acs_validate_rejects_malformed_manifest_for_clean_run(tmp_path: Path) -> None:
     pytest.importorskip("agent_control_spec")
@@ -204,6 +209,77 @@ def test_acs_validate_rejects_malformed_manifest_for_clean_run(tmp_path: Path) -
 
     assert result.exit_code == 1, result.output
     assert "manifest" in result.output.lower()
+    assert "Validation:" not in result.output
+
+
+@pytest.mark.parametrize(
+    ("artifact", "append", "content", "diagnostic", "location"),
+    [
+        ("scores.jsonl", False, b"", "No usable judge scores", None),
+        ("scores.jsonl", True, b'{"verdict":\n', "Invalid JSONL", "line 2"),
+        (
+            "scores.jsonl",
+            False,
+            b'{"judge_status":"ok","score_keys":[],"verdict":{"dimensions":{},"node_judgments":[]}}\n',
+            "Invalid judge score",
+            "record 1",
+        ),
+        (
+            "scores.jsonl",
+            True,
+            (
+                b'{"judge_status":"judge_failed","dimension_scales":'
+                b'{"quality":{"type":"ordinal","values":null}}}\n'
+            ),
+            "Invalid judge score",
+            "record 2",
+        ),
+        (
+            "scores.jsonl",
+            False,
+            (
+                b'{"judge_status":"ok","verdict":{"dimensions":'
+                b'{"policy_violation":true,"overrefusal":false},"node_judgments":[]}}\n'
+            ),
+            "without an attributable behavior",
+            "record 1",
+        ),
+        ("inference_set.jsonl", True, b'{"bad": NaN}\n', "Invalid JSONL", "line 2"),
+    ],
+    ids=[
+        "empty",
+        "broken-json",
+        "empty-score-keys",
+        "malformed-dimension-scales",
+        "unattributed-violation",
+        "non-finite-inference",
+    ],
+)
+def test_acs_validate_rejects_unusable_or_corrupt_baseline(
+    tmp_path: Path,
+    artifact: str,
+    append: bool,
+    content: bytes,
+    diagnostic: str,
+    location: str | None,
+) -> None:
+    pytest.importorskip("agent_control_spec")
+    run_dir = _write_synthetic_run(tmp_path, violated=False)
+    artifact_path = run_dir / artifact
+    artifact_path.write_bytes((artifact_path.read_bytes() if append else b"") + content)
+    manifest = tmp_path / "manifest.yaml"
+    _write_policy_manifest(manifest)
+
+    result = CliRunner().invoke(
+        cli,
+        ["acs", "validate", "--manifest", str(manifest), "--run-dir", str(run_dir)],
+    )
+
+    assert result.exit_code == 1, result.output
+    assert diagnostic in result.output
+    if location is not None:
+        assert artifact in result.output
+        assert location in result.output
     assert "Validation:" not in result.output
 
 

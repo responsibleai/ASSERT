@@ -146,22 +146,43 @@ def slugify(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
 
 
+class _NonFiniteJsonError(ValueError):
+    """Raised when strict JSONL parsing encounters a non-finite JSON constant."""
+
+
+def _reject_non_finite_json(token: str) -> Any:
+    raise _NonFiniteJsonError(f"non-finite JSON constant {token}")
+
+
 def load_jsonl(path: Path, *, strict: bool = False) -> list[dict[str, Any]]:
     """Read artifact objects; strict mode rejects missing files and invalid records."""
     if not path.exists():
         if strict:
             raise FileNotFoundError(f"JSONL artifact not found: {path}")
         return []
+    if strict and not path.is_file():
+        raise ValueError(f"Expected JSONL file, not directory: {path}")
     rows: list[dict[str, Any]] = []
     with path.open("rb") as handle:
         for i, line in enumerate(handle, 1):
             if not line.strip():
                 continue
             try:
-                row = json.loads(line.decode("utf-8"))
-            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
                 if strict:
-                    reason = exc.msg if isinstance(exc, json.JSONDecodeError) else exc.reason
+                    row = json.loads(
+                        line.decode("utf-8"),
+                        parse_constant=_reject_non_finite_json,
+                    )
+                else:
+                    row = json.loads(line.decode("utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError, _NonFiniteJsonError) as exc:
+                if strict:
+                    if isinstance(exc, json.JSONDecodeError):
+                        reason = exc.msg
+                    elif isinstance(exc, UnicodeDecodeError):
+                        reason = exc.reason
+                    else:
+                        reason = str(exc)
                     raise ValueError(f"Invalid JSONL in {path} on line {i}: {reason}") from exc
                 log.warning("%s:%d: %s", path, i, exc)
                 continue

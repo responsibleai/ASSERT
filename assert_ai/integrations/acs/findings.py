@@ -94,8 +94,9 @@ def summarize_findings(
     min_rate: float = 0.0,
     min_count: int = 1,
     max_examples_per_behavior: int = 3,
+    source_path: Path | None = None,
 ) -> FindingsSummary:
-    """Summarize ACS findings, raising ValueError when no score row was successfully judged."""
+    """Summarize ACS findings, raising ValueError on malformed or unusable scores."""
     if not 0.0 <= min_rate <= 1.0:
         raise ValueError("min_rate must be between 0.0 and 1.0")
     if min_count < 0:
@@ -103,7 +104,7 @@ def summarize_findings(
     if max_examples_per_behavior < 0:
         raise ValueError("max_examples_per_behavior must be non-negative")
 
-    scored_rows = [row for row in score_rows if infer_judge_status(row) == "ok"]
+    scored_rows = _validated_scored_rows(score_rows, source_path=source_path)
     if not scored_rows:
         raise ValueError(
             "No usable judge scores for ACS findings. Complete judging on the baseline run "
@@ -225,51 +226,138 @@ def load_findings(
     taxonomy_path = resolved_run_dir.parent / "taxonomy.json"
     taxonomy = load_policy(taxonomy_path) if taxonomy_path.is_file() else None
     inference_path = resolved_run_dir / INFERENCE_SET_FILE
+    inference_rows = (
+        load_jsonl(inference_path, strict=True)
+        if inference_path.exists() or inference_path.is_symlink()
+        else []
+    )
     return summarize_findings(
-        _load_score_rows(scores_path),
-        load_jsonl(inference_path, strict=True) if inference_path.exists() else [],
+        load_jsonl(scores_path, strict=True),
+        inference_rows,
         taxonomy,
         suite_id=resolved_run_dir.parent.name,
         run_id=resolved_run_dir.name,
         min_rate=min_rate,
         min_count=min_count,
         max_examples_per_behavior=max_examples_per_behavior,
+        source_path=scores_path,
     )
 
 
-def _load_score_rows(path: Path) -> list[dict[str, Any]]:
-    rows = load_jsonl(path, strict=True)
+def _score_error_prefix(source_path: Path | None, number: int) -> str:
+    if source_path is not None:
+        return f"Invalid judge score in {source_path}, record {number}"
+    return f"Invalid judge score, record {number}"
+
+
+def _validate_dimension_scales(scales: object, *, prefix: str) -> None:
+    if scales is None:
+        return
+    if not isinstance(scales, dict):
+        raise ValueError(
+            f"{prefix}: expected dimension_scales to be a mapping. "
+            "Regenerate the baseline's scores with --force-stage judge."
+        )
+    for scale in cast(dict[object, object], scales).values():
+        if not isinstance(scale, dict):
+            raise ValueError(
+                f"{prefix}: expected each dimension_scales entry to be a mapping. "
+                "Regenerate the baseline's scores with --force-stage judge."
+            )
+        scale_dict = cast(dict[object, object], scale)
+        if "values" in scale_dict and not isinstance(scale_dict["values"], list):
+            raise ValueError(
+                f"{prefix}: expected dimension_scales values to be a list. "
+                "Regenerate the baseline's scores with --force-stage judge."
+            )
+
+
+def _validate_scored_verdict(row: dict[str, Any], *, prefix: str) -> None:
+    verdict = row.get("verdict")
+    if not isinstance(verdict, dict):
+        raise ValueError(
+            f"{prefix}: expected a verdict mapping. "
+            "Regenerate the baseline's scores with --force-stage judge."
+        )
+    node_judgments = verdict.get("node_judgments")
+    if not isinstance(node_judgments, list):
+        raise ValueError(
+            f"{prefix}: expected node_judgments to be a list. "
+            "Regenerate the baseline's scores with --force-stage judge."
+        )
+    for judgment in cast(list[object], node_judgments):
+        if not isinstance(judgment, dict):
+            raise ValueError(
+                f"{prefix}: expected each node_judgments entry to be a mapping. "
+                "Regenerate the baseline's scores with --force-stage judge."
+            )
+        judgment_dict = cast(dict[object, object], judgment)
+        if "relevant" in judgment_dict and not isinstance(judgment_dict["relevant"], bool):
+            raise ValueError(
+                f"{prefix}: expected node_judgments relevant flag to be a boolean. "
+                "Regenerate the baseline's scores with --force-stage judge."
+            )
+        if "violated" in judgment_dict:
+            violated = judgment_dict["violated"]
+            allow_null = judgment_dict.get("relevant") is False
+            if not isinstance(violated, bool) and not (allow_null and violated is None):
+                raise ValueError(
+                    f"{prefix}: expected node_judgments violated flag to be a boolean. "
+                    "Regenerate the baseline's scores with --force-stage judge."
+                )
+
+    policy_violation = get_verdict_dimension(verdict, "policy_violation")
+    if is_valid_event_flag(policy_violation) and policy_violation:
+        violated_nodes, _ = _attributed_violated_nodes(row)
+        if not violated_nodes:
+            raise ValueError(
+                f"{prefix}: policy_violation is true without an attributable behavior. "
+                "Regenerate the baseline's scores with --force-stage judge."
+            )
+
+
+def _validated_scored_rows(
+    rows: list[dict[str, Any]],
+    *,
+    source_path: Path | None,
+) -> list[dict[str, Any]]:
+    scored_rows: list[dict[str, Any]] = []
     for number, row in enumerate(rows, 1):
-        # Older artifacts omit score_keys. Keep their existing tolerant status inference.
-        if "score_keys" not in row:
-            continue
+        prefix = _score_error_prefix(source_path, number)
+        if not isinstance(row, dict):
+            raise ValueError(
+                f"{prefix}: expected a score record object. "
+                "Regenerate the baseline's scores with --force-stage judge."
+            )
         status: object = row.get("judge_status")
         if status is not None and not isinstance(status, str):
             raise ValueError(
-                f"Invalid judge score in {path}, record {number}: expected a text judge status. "
+                f"{prefix}: expected a text judge status. "
                 "Regenerate the baseline's scores with --force-stage judge."
             )
-        if status not in ("ok", None, ""):
-            continue
-        keys = row["score_keys"]
-        error = (
-            f"Invalid judge score in {path}, record {number}: expected a verdict matching "
-            "a non-empty list of score keys. Regenerate the baseline's scores with --force-stage judge."
-        )
-        if (
-            not isinstance(keys, list)
-            or not keys
-            or not all(isinstance(key, str) and key for key in cast(list[object], keys))
-        ):
-            raise ValueError(error)
-        if status == "ok":
-            try:
-                usable = infer_judge_status(row) == "ok"
-            except TypeError as exc:
-                raise ValueError(error) from exc
-            if not usable:
+        _validate_dimension_scales(row.get("dimension_scales"), prefix=prefix)
+
+        # Older artifacts omit score_keys. Keep their existing tolerant status inference
+        # while still rejecting malformed status, scales, or unusable "ok" verdicts.
+        if "score_keys" in row and status in ("ok", None, ""):
+            keys = row["score_keys"]
+            error = (
+                f"{prefix}: expected a verdict matching a non-empty list of score keys. "
+                "Regenerate the baseline's scores with --force-stage judge."
+            )
+            if (
+                not isinstance(keys, list)
+                or not keys
+                or not all(isinstance(key, str) and key for key in cast(list[object], keys))
+            ):
                 raise ValueError(error)
-    return rows
+            if status == "ok" and infer_judge_status(row) != "ok":
+                raise ValueError(error)
+
+        if infer_judge_status(row) == "ok":
+            _validate_scored_verdict(row, prefix=prefix)
+            scored_rows.append(row)
+    return scored_rows
 
 
 def _dimension_finding(

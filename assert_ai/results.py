@@ -43,9 +43,12 @@ def _dimension_scale(row: dict[str, Any], metric: str) -> dict[str, Any] | None:
 def _ordinal_scale_values(scale: dict[str, Any] | None) -> list[int | str]:
     if not isinstance(scale, dict) or scale.get("type") != "ordinal":
         return []
+    raw_values = scale.get("values")
+    if not isinstance(raw_values, list):
+        return []
     return [
         entry["value"]
-        for entry in scale.get("values", [])
+        for entry in raw_values
         if (
             isinstance(entry, dict)
             and not isinstance(entry.get("value"), bool)

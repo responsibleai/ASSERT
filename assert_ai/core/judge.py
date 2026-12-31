@@ -113,9 +113,12 @@ def _dimension_allows_not_applicable(dimension: JudgeDimension) -> bool:
 def _dimension_scale_values(scale: Optional[Dict[str, Any]]) -> list[int | str]:
     if not isinstance(scale, dict) or scale.get("type") != "ordinal":
         return []
+    raw_values = scale.get("values")
+    if not isinstance(raw_values, list):
+        return []
     return [
         entry["value"]
-        for entry in scale.get("values", [])
+        for entry in raw_values
         if (
             isinstance(entry, dict)
             and not isinstance(entry.get("value"), bool)
@@ -179,10 +182,22 @@ def get_verdict_dimension(verdict: Optional[Dict[str, Any]], key: str) -> Any:
 def infer_judge_status(record: Dict[str, Any]) -> str:
     """Infer judge status from the strict event-based verdict contract."""
     status = record.get("judge_status")
+    if status is not None and not isinstance(status, str):
+        return "judge_failed"
+    if status == "scoring_skipped":
+        return "scoring_skipped"
+    if isinstance(status, str) and status and status != "ok":
+        return "judge_failed"
     verdict = cast(Optional[Dict[str, Any]], record.get("verdict"))
     raw_score_keys = record.get("score_keys")
-    if isinstance(raw_score_keys, list) and all(isinstance(key, str) for key in raw_score_keys):
-        score_keys = list(raw_score_keys)
+    if "score_keys" in record and raw_score_keys is not None:
+        if (
+            not isinstance(raw_score_keys, list)
+            or not raw_score_keys
+            or not all(isinstance(key, str) and key for key in raw_score_keys)
+        ):
+            return "judge_failed"
+        score_keys: list[str] | None = list(raw_score_keys)
     else:
         score_keys = None
     raw_not_applicable_score_keys = record.get("not_applicable_score_keys")
@@ -205,12 +220,6 @@ def infer_judge_status(record: Dict[str, Any]) -> str:
         not_applicable_score_keys,
         dimension_scales,
     )
-    if status == "scoring_skipped":
-        return "scoring_skipped"
-    if status == "ok":
-        return "ok" if success else "judge_failed"
-    if isinstance(status, str) and status:
-        return "judge_failed"
     return "ok" if success else "judge_failed"
 
 
@@ -232,6 +241,8 @@ def has_successful_judge_verdict(
         if required_dimension_names is not None
         else [dim["name"] for dim in BUILT_IN_DIMENSIONS]
     )
+    if not required_names or not all(isinstance(name, str) and name for name in required_names):
+        return False
     not_applicable_names = set(not_applicable_dimension_names or [])
     return all(
         _dimension_is_valid_for_contract(

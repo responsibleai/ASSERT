@@ -50,6 +50,56 @@ class LoadJsonlTest(unittest.TestCase):
             append_jsonl_row(path, {"id": "resumed"})
             self.assertEqual(load_jsonl(path), [{"id": "prior"}, {"id": "resumed"}])
 
+    def test_load_jsonl_strict_rejects_missing_file_and_directory(self) -> None:
+        with TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            with self.assertRaises(FileNotFoundError):
+                load_jsonl(root / "missing.jsonl", strict=True)
+            with self.assertRaisesRegex(ValueError, "Expected JSONL file, not directory"):
+                load_jsonl(root, strict=True)
+
+    def test_load_jsonl_strict_preserves_line_numbers_across_blank_lines(self) -> None:
+        with TemporaryDirectory() as tmp_dir:
+            path = Path(tmp_dir) / "data.jsonl"
+            path.write_text('{"a": 1}\n\nnot json\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, r"Invalid JSONL .* on line 3"):
+                load_jsonl(path, strict=True)
+            with self.assertLogs("assert_ai.core.io", level="WARNING"):
+                self.assertEqual(load_jsonl(path, strict=False), [{"a": 1}])
+
+    def test_load_jsonl_strict_rejects_non_finite_constants_and_non_objects(self) -> None:
+        with TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            for constant in ("NaN", "Infinity", "-Infinity"):
+                with self.subTest(constant=constant):
+                    path = root / f"{constant}.jsonl"
+                    path.write_text(f'{{"ok": 1}}\n{{"bad": {constant}}}\n', encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, r"Invalid JSONL .* on line 2"):
+                        load_jsonl(path, strict=True)
+
+            non_obj = root / "non_obj.jsonl"
+            non_obj.write_text('{"ok": 1}\n\n[1, 2]\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, r"Expected JSON object .* on line 3"):
+                load_jsonl(non_obj, strict=True)
+
+    def test_load_jsonl_strict_redacts_record_contents_in_errors(self) -> None:
+        secret = "ghp_STRICTJSONLSECRET9876543210"
+        cases = (
+            ("broken-json", f'{{"token": "{secret}"\n'.encode()),
+            ("invalid-utf8", f'{{"token": "{secret}", "x": "'.encode() + b"\xe2\x82"),
+            ("non-object", f'"{secret}"\n'.encode()),
+            ("non-finite", f'{{"token": "{secret}", "score": NaN}}\n'.encode()),
+        )
+        with TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            for name, payload in cases:
+                with self.subTest(case=name):
+                    path = root / f"{name}.jsonl"
+                    path.write_bytes(payload)
+                    with self.assertRaises(ValueError) as ctx:
+                        load_jsonl(path, strict=True)
+                    self.assertNotIn(secret, str(ctx.exception))
+
 
 class LoadJsonTest(unittest.TestCase):
     def test_load_json_returns_none_for_missing_file(self) -> None:

@@ -59,13 +59,17 @@ assert-ai acs generate --run-dir artifacts/results/<suite>/<run> --out artifacts
 
 ACS needs at least one successfully judged case. An empty score file or a run
 with only failed or skipped scores is not evidence of a clean baseline.
-Generation and validation stop on malformed JSONL in either artifact. When a
-saved score declares score keys, ASSERT also rejects a judge status that is
-neither text nor null, or a score marked successful whose verdict does not
-match the declared keys. Regenerate the affected artifact, then retry. To
-replace damaged scores, rerun the baseline's eval config with
+Generation and validation stop on malformed JSONL in either artifact. ASSERT
+also rejects scores with a judge status that is neither text nor null,
+malformed `dimension_scales` or `node_judgments`, a `policy_violation` that
+cannot be tied to any behavior, or (when a score declares `score_keys`) a
+score marked successful whose verdict does not match the declared keys.
+Regenerate the affected artifact, then retry. To replace damaged scores, rerun
+the baseline's eval config with
 `assert-ai run --config <path> --force-stage judge`: a plain resume can reuse
-saved score records.
+saved score records. For a damaged `inference_set.jsonl`, rerun with
+`assert-ai run --config <path> --force-stage inference`, which reruns the
+target and requires re-judging.
 Failed or skipped scores do not count toward findings. Older scores without
 declared keys still use the existing status inference. If only some records are
 usable, ASSERT logs how many it used. A scored run with no actionable findings
