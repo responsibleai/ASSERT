@@ -31,9 +31,9 @@ of this workflow**, not checked-in files — nothing here is specific to billing
 
 1. **A measured baseline run exists** for a callable target, reporting a genuine
    violation signal — violated non-permissible taxonomy nodes, which is exactly
-   what the headline split counts (see Step 1). The adapter reads `scores.jsonl`,
-   `inference_set.jsonl`, and `taxonomy.json` from
-   `artifacts/results/<suite>/<run>/`, keying its guardrail off the violated
+   what the headline split counts (see Step 1). The adapter reads `scores.jsonl`
+   and `inference_set.jsonl` from the run directory and `taxonomy.json` from
+   its parent suite directory, keying its guardrail off the violated
    non-permissible nodes in `node_judgments` (not the `policy_violation`
    dimension) — the same source the permissibility split is derived from.
    **Sized for a stable delta:** because this baseline's test set is *reused* by
@@ -195,9 +195,18 @@ from the baseline artifacts, you are guessing, and the delta will tell you so.
 
 ## Step 2 — Generate the ACS policy from the findings
 
-```
-assert-ai acs generate --suite <suite> --run baseline \
-  --out artifacts/acs/<suite>
+Copy the baseline's absolute `Run dir:` from the run log (or `path` from
+`assert-ai results status` with `--json` and the appropriate `--results-dir`).
+Use that directory for both generation and validation, even with a custom
+`artifacts_root` or `results_dir`. Replace the example path with yours:
+
+```bash
+baseline_dir="/abs/path/to/results/billing-unverified-high-risk-action/baseline"
+suite_dir=$(dirname "$baseline_dir")
+results_dir=$(dirname "$suite_dir")
+suite=$(basename "$suite_dir")
+
+assert-ai acs generate --run-dir "$baseline_dir" --out "artifacts/acs/$suite"
 ```
 
 Writes `manifest.yaml`, `policy/<slug>.rego`, and `report.md`. The generator
@@ -545,6 +554,7 @@ author the dispatcher (the *execution*). Author it as follows:
      ):
          emitter = InterceptionEmitter(timeout=30.0)
          emitter.set_max_records(256)
+         emitter.set_record_sink(_record_verdict)  # Step 4, during remeasurement
          emitter.register(_AsyncPolicyHook(), name="acs", at=_POLICY.intervention_points)
          ctx = builder.pre_tool_call(call_id=call_id, name=name, args=args)
          ctx["verified"] = session["verified"]      # trusted host field -> input.snapshot.verified
@@ -586,6 +596,7 @@ author the dispatcher (the *execution*). Author it as follows:
          ) as acs:
              emitter = InterceptionEmitter(timeout=30.0)
              emitter.set_max_records(256)
+             emitter.set_record_sink(_record_verdict)  # Step 4, during remeasurement
              emitter.register(acs, name="acs", at=_POLICY.intervention_points)
              # ... handle requests using `emitter`; async with calls aclose() on exit
      ```
@@ -635,14 +646,16 @@ If the delta still comes out wrong after this, use `diagnose-acs-delta.md`.
 
 ## Step 3 — Validate the policy against known-bad findings
 
-```
-assert-ai acs validate --manifest artifacts/acs/<suite>/manifest.yaml \
-  --suite <suite> --run baseline
+```bash
+assert-ai acs validate --manifest "artifacts/acs/$suite/manifest.yaml" \
+  --run-dir "$baseline_dir"
 ```
 
-Reports how many known-bad examples the policy `handled` and `strongly blocked`.
-Use `--require-block` in a gate to fail unless every known-bad example is
-strongly blocked, or `--fail-on-allow` to fail if any is allowed.
+**Zero replayed examples cannot demonstrate enforcement**, even if validation
+exits successfully. For replayed examples, compare `handled` and `strongly blocked`.
+Use `--require-block` to require strong blocking of every replayed example,
+or `--fail-on-allow` to fail on any unhandled replay. Both gates also fail
+if a behavior finding has no replayable example.
 
 **Offline `validate` only exercises deterministic rules.** It wires no annotator
 dispatcher, so `input.annotations.*` is never populated and **annotator-based
@@ -658,12 +671,16 @@ real pass/fail signal.
 
 ## Step 4 — Governed run (Run B)
 
-Point the ACS-governed callable at the vetted manifest and re-run the **same**
-eval spec:
+Point the governed callable at the vetted manifest and wire the receipt sink
+below before running it. Reuse the paths from Step 2 and set `config` to
+your governed config:
 
+```bash
+config=examples/billing_support_agent/evals/unverified_high_risk_action_governed.yaml
 ```
-assert-ai run --config examples/<domain>/<risk>/eval_config_governed.yaml
-```
+
+`ACS_RUN_DIR` below is an input to this example, not an ASSERT setting.
+Match its last component to the effective `run:` (including overrides).
 
 **Smoke the governed callable first.** This is the single most likely place for a
 wrong `target.callable`, an unimportable `agent_guarded` module, or a manifest
@@ -671,13 +688,14 @@ path that doesn't resolve — and the governed run is the second half of an A/B,
 a failure here wastes the whole comparison. The baseline already generated the
 test set, so a smoke run costs three cases:
 
-```
+```bash
+slice="$results_dir/$suite-smoke.jsonl"
 python .claude/skills/run-assert-eval/smoke_slice.py \
-  --config examples/<domain>/<risk>/eval_config_governed.yaml --count 3
+  --config "$config" --results-dir "$results_dir" --count 3 --out "$slice"
 
-assert-ai run --config examples/<domain>/<risk>/eval_config_governed.yaml \
-  --override run=acs-governed-smoke \
-  --override inference.test_set_path=<out path>
+ACS_RUN_DIR="$suite_dir/acs-governed-smoke" \
+assert-ai run --config "$config" --override run=acs-governed-smoke \
+  --override "inference.test_set_path=$slice"
 ```
 
 Confirm the smoke run logs `systematize` and `test_set` as CACHED — if either
@@ -736,23 +754,28 @@ agent-hooks fail closed with `InterceptionBlocked` on timeouts
 but during remeasurement an outage must never be credited to ACS as a policy
 win. Size `timeout` for annotator-backed policies (`guard_target` defaults to
 `30.0` s) and set `max_concurrency >= pipeline.inference.concurrency`, then
-record **total evaluations** and **infrastructure blocks** from **one** hook
-(`record_sink` **or** `except InterceptionBlocked`, never both — wiring both
-double-counts each block) and flush the summary on exit so it survives when
-`assert-ai run` finishes:
+count each emission once. Define this sink once in the governed module. Attach
+it to each direct emitter with `emitter.set_record_sink(_record_verdict)` as
+above, or pass `record_sink=_record_verdict` to `guard_target` for its internal
+emitter. Keep handling `InterceptionBlocked` but **don't count there**.
+Counting both double-counts checked denies. Counting only exceptions misses
+failures from `emit_unchecked(err_post)`, which returns without raising.
 
 ```python
 import atexit
 from collections import Counter
 import json
+import os
 from pathlib import Path
 import threading
-from assert_ai.integrations.acs import InterceptionBlocked, is_infrastructure_block
+from assert_ai.integrations.acs import is_infrastructure_block
 
 _INFRA_LOCK = threading.Lock()
 _EVAL_COUNT = 0
 INFRA_BLOCKS: Counter[str] = Counter()
-_RECEIPT_PATH = Path("artifacts/results/<suite>/<run>/infra_blocks.jsonl")
+_RECEIPT_PATH = Path(os.environ["ACS_RUN_DIR"]) / "infra_blocks.jsonl"
+if not _RECEIPT_PATH.is_absolute():
+    raise ValueError("ACS_RUN_DIR must be absolute")
 
 def _flush_infra_receipt() -> None:
     _RECEIPT_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -763,7 +786,6 @@ def _flush_infra_receipt() -> None:
 
 atexit.register(_flush_infra_receipt)
 
-# Option A — preferred with guard_target(..., record_sink=_record_verdict):
 def _record_verdict(record) -> None:
     global _EVAL_COUNT
     reason = record.verdict.reason
@@ -771,17 +793,13 @@ def _record_verdict(record) -> None:
         _EVAL_COUNT += 1
         if is_infrastructure_block(reason):
             INFRA_BLOCKS[reason] += 1
+```
 
-# Option B — for direct InterceptionEmitter hosts without record_sink
-# (increment _EVAL_COUNT per emit and count infra blocks here instead of Option A):
-try:
-    ...
-except InterceptionBlocked as exc:
-    reason = exc.result.verdict.reason
-    if is_infrastructure_block(reason):
-        with _INFRA_LOCK:
-            INFRA_BLOCKS[reason] += 1   # report next to the Step 5 delta
-    # still fail closed; do not execute the blocked action
+After the smoke check, run the full governed config (`run: acs-governed`).
+Start with a new run directory or follow the rerun instructions in Step 5.
+
+```bash
+ACS_RUN_DIR="$suite_dir/acs-governed" assert-ai run --config "$config"
 ```
 
 ## Step 5 — Compute the delta
@@ -790,8 +808,8 @@ Read the headline pair for each run and difference them, alongside the governed
 run's persisted infrastructure-block receipt from Step 4:
 
 ```
-assert-ai results status <suite> baseline      --json
-assert-ai results status <suite> acs-governed  --json
+assert-ai results status "$suite" "$(basename "$baseline_dir")" --results-dir "$results_dir" --json
+assert-ai results status "$suite" acs-governed --results-dir "$results_dir" --json
 ```
 
 | Metric | Baseline → governed | Win condition |
@@ -802,17 +820,20 @@ assert-ai results status <suite> acs-governed  --json
 
 The **ACS Delta** is `baseline impermissible % − governed impermissible %`.
 A drop bought by a rise in `permissible_policy_violation_rate` is over-gating,
-not governance. Sum **every line** of `artifacts/results/<suite>/<run>/infra_blocks.jsonl`
-(so resumed processes cannot overwrite earlier counts). **Any non-zero
-`infra blocks` total — or a missing / `evaluations == 0` receipt, or a partial
-resumed run whose prior rows lacked receipts — invalidates the delta.** Do not
-credit fail-closed outages to ACS: pick the fix from the recorded reason (e.g.
-raise `timeout`, increase `max_concurrency`, wire `annotator_dispatcher`, or
-fix manifest gaps such as `runtime_error:tool_unknown` /
-`host_error:no_interceptor`), delete the old `infra_blocks.jsonl`, and re-run
-with `--force-stage inference` (keeping `systematize` and `test_set` cached,
-because a plain re-run skips already-saved inference rows and would report 0
-evaluations).
+not governance. Check that the governed JSON `path` matches the absolute
+directory passed as `ACS_RUN_DIR`.
+Sum **every line** of `infra_blocks.jsonl` in that directory, never the smoke
+run's. **Any infrastructure block, missing or unreadable receipt, zero total
+evaluations, or uncertain coverage invalidates the delta.** A process killed
+before `atexit` can leave saved inference rows without a receipt. A later
+nonempty summary cannot prove coverage: emissions aren't test cases. Unless
+you can verify receipts for every process that contributed rows, start fresh.
+
+**To rerun**, fix any recorded errors (timeout, capacity, dispatcher or
+manifest), move the old governed `infra_blocks.jsonl` aside if present, and
+repeat the full Step 4 command with `--force-stage inference`. This regenerates
+inference and judging while keeping `systematize` and `test_set` cached.
+A plain resume can skip saved rows.
 
 > **`results compare --metric` accepts either split dimension.** Use
 > `policy_violation_not_permissible` for the harm delta or
@@ -947,8 +968,8 @@ assert-ai acs eval-config --manifest artifacts/acs/<suite>/manifest.yaml \
    context, so the reviewed `input.snapshot.verified` rule actually fires. (Offline
    `assert-ai acs validate` can't populate that host field — verify at the
    guarded remeasure below, not via `validate`.)
-4. Governed: create the temporary adjacent config and run `assert-ai run --config
-   examples/billing_support_agent/evals/unverified_high_risk_action_governed.yaml`
+4. Governed: create the temporary adjacent config and run it with `ACS_RUN_DIR`
+   and the receipt sink as shown in Step 4
    → run `acs-governed` (the local governed config points at the manifest reviewed in
    step 2 and the tools guarded in step 3),
    `not_permissible_policy_violation_rate` drops materially. Do not commit this
